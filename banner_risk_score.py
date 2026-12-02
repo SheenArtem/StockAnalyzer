@@ -86,7 +86,8 @@ def _load_history():
     return pcr, fgi
 
 
-def compute_risk_score(today_signals: dict, panel_history: Optional[dict] = None) -> dict:
+def compute_risk_score(today_signals: dict, panel_history: Optional[dict] = None,
+                       *, as_of: pd.Timestamp | None = None) -> dict:
     """
     Parameters
     ----------
@@ -96,6 +97,9 @@ def compute_risk_score(today_signals: dict, panel_history: Optional[dict] = None
     panel_history : dict, optional
         Pre-loaded {sig_name: pd.Series} for m1b/rv10/rv30 from crash_predictor panel.
         If None, only PCR/FGI computed (m1b/rv10/rv30 contribute None).
+
+    as_of : timestamp, optional
+        Exclude every later session from percentile ranks when archiving historical readings.
 
     Returns
     -------
@@ -130,6 +134,8 @@ def compute_risk_score(today_signals: dict, panel_history: Optional[dict] = None
                               "contribution": None, "missing_reason": "no history"}
             continue
 
+        if as_of is not None:
+            hist = hist.loc[pd.to_datetime(hist.index) <= as_of]
         rank = _percentile_rank(value, hist, DIRECTION_HIGH_DANGER[sig])
         if rank is None:
             breakdown[sig] = {"value": value, "rank": None, "weight": weight,

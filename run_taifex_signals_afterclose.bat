@@ -53,63 +53,66 @@ REM ============================================================
 cd /d C:\GIT\StockAnalyzer
 
 set PYTHONIOENCODING=utf-8
+set "SA_JOB_LOG=taifex_afterclose.log"
+set "SA_JOB_EXIT=0"
+set "SA_FAILED_STAGES="
 
 call :log "TAIFEX afterclose archive starting"
 
 call :log "[stage]ATM PUT premium"
-python tools\fetch_atm_put_premium.py >> taifex_afterclose.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\fetch_atm_put_premium.py
 
 call :log "[stage]Minifutures OI ratio"
-python tools\fetch_minifutures_ratio.py >> taifex_afterclose.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\fetch_minifutures_ratio.py
 
 call :log "[stage]Options institutional"
-python tools\fetch_options_institutional.py >> taifex_afterclose.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\fetch_options_institutional.py
 
 call :log "[stage]Daily PCR + FGI append (BL-5 Part 2)"
-python tools\append_today_pcr_fgi.py >> taifex_afterclose.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\append_today_pcr_fgi.py
 
-call :log "[stage]Banner Risk Score archive (depends on PCR/FGI above)"
-python tools\archive_risk_score.py >> taifex_afterclose.log 2>&1
-
-call :log "[stage]Banner TW FGI archive (5 sub-scores snapshot)"
-python tools\archive_tw_fgi.py >> taifex_afterclose.log 2>&1
+call :log "[stage]TAIEX price refresh (System 2/3 input)"
+call "%~dp0tools\run_logged_stage.bat" tools\refresh_taiex_price.py
 
 call :log "[stage]Banner M1B ratio archive (CBC + TWSE FMTQIK)"
-python tools\archive_m1b_ratio.py >> taifex_afterclose.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\archive_m1b_ratio.py
+
+call :log "[stage]Banner Risk Score archive (depends on PCR/FGI above)"
+call "%~dp0tools\run_logged_stage.bat" tools\archive_risk_score.py
+
+call :log "[stage]Banner TW FGI archive (5 sub-scores snapshot)"
+call "%~dp0tools\run_logged_stage.bat" tools\archive_tw_fgi.py
 
 call :log "[stage]CBC time deposits monthly fetch (1.5-2mo lag)"
-python tools\fetch_cbc_time_deposits.py >> taifex_afterclose.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\fetch_cbc_time_deposits.py
 
 REM TAIEX daily refresh MUST run before System 2/3 checks: the parquet was a
 REM one-shot manual fetch (frozen at 2026-05-08 for 2 months, checks silently
 REM evaluated stale data). Added 2026-07-06.
-call :log "[stage]TAIEX price refresh (System 2/3 input)"
-python tools\refresh_taiex_price.py >> taifex_afterclose.log 2>&1
-
 call :log "[stage]System 2 daily check (informational tier)"
-python tools\system2_daily_check.py >> taifex_afterclose.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\system2_daily_check.py
 
 call :log "[stage]Vol Complex archive (VIX termstruct / VVIX / SKEW / OVX, informational)"
-python tools\fred_fetcher.py --refresh >> taifex_afterclose.log 2>&1
-python tools\archive_vol_complex.py >> taifex_afterclose.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\fred_fetcher.py --refresh
+call "%~dp0tools\run_logged_stage.bat" tools\archive_vol_complex.py
 
 call :log "[stage]System 3 VIX term check (4.06x lift at backwardation, SOP-14)"
-python tools\system3_vix_term_check.py >> taifex_afterclose.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\system3_vix_term_check.py
 
 call :log "[stage]System 3 daily check (1w-1mo early warning)"
-python tools\system3_daily_check.py >> taifex_afterclose.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\system3_daily_check.py
 
 call :log "[stage]System 3 MOVE shock alert (S3-a, SOP-14 informational)"
-python tools\system3_move_check.py >> taifex_afterclose.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\system3_move_check.py
 
 call :log "[stage]System 3 SPX gap-down alert (S3-b, SOP-14 informational)"
-python tools\system3_spx_check.py >> taifex_afterclose.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\system3_spx_check.py
 
 call :log "TAIFEX afterclose archive done"
 
-REM Best-effort: failures do not fail the task. The 00:00 scanner run is
-REM the authoritative source of truth (TUE-SAT) and will pick up gaps.
-exit /b 0
+REM Finish all stages and return nonzero if any stage failed.
+if not "%SA_JOB_EXIT%"=="0" call :log "[DEGRADED] Failed stages:%SA_FAILED_STAGES%"
+exit /b %SA_JOB_EXIT%
 
 REM ISO-8601 timestamped log line; %~1 = message (see AGENTS.md ASCII-only rule)
 :log

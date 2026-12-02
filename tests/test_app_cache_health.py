@@ -7,7 +7,7 @@ from streamlit.testing.v1 import AppTest
 import portfolio_store
 
 
-def test_cache_health_scan_is_on_demand(tmp_path, monkeypatch):
+def test_cache_health_scan_is_on_demand(tmp_path, monkeypatch, local_web_client):
     app_file = tmp_path / 'app.py'
     copyfile(Path(__file__).resolve().parents[1] / 'app.py', app_file)
     monkeypatch.syspath_prepend(str(tmp_path))

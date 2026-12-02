@@ -323,7 +323,7 @@ def sync_fundamental_to_finmind_cache(raise_on_error: bool = False) -> int:
     return synced
 
 
-def run_bulk_update() -> bool:
+def run_bulk_update(target_period: int | None = None) -> bool:
     """Cache 三層 Layer 2: 用 mopsfin bulk CSV 一次更新全市場最新月營收。
 
     特性:
@@ -339,7 +339,10 @@ def run_bulk_update() -> bool:
         df = fetch_bulk_monthly_revenue(include_otc=True)
         existing = _load_existing_revenue_aggregate()
         coverage = validate_bulk_cross_section(df, existing)
-        required_period = expected_revenue_period()
+        if target_period is not None and coverage['latest_period'] != target_period:
+            raise BulkRevenueSafetyError(
+                f"official latest month {coverage['latest_period']} cannot fill requested {target_period}")
+        required_period = expected_revenue_period() if target_period is None else target_period
         if coverage['latest_period'] < required_period:
             raise BulkRevenueSafetyError(
                 f"bulk latest period {coverage['latest_period']} is stale; "

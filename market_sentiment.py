@@ -74,7 +74,7 @@ def get_market_sentiment_score() -> Dict[str, Any]:
             _p = os.path.join('data', 'sentiment', 'tw_fgi_history.parquet')
             if os.path.exists(_p):
                 _row = pd.read_parquet(_p).iloc[-1]
-                _age = (pd.Timestamp.now() - pd.Timestamp(_row['date'])).days
+                _age = (pd.Timestamp.now() - pd.Timestamp(_row['data_date'])).days
                 if _age <= 3:
                     raw = float(_row['score'])
                     data_date = str(_row.get('data_date', _row['date']))

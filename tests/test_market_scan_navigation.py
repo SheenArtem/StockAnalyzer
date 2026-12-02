@@ -15,7 +15,7 @@ import weekly_chip_loader as chip
 from analysis_engine import TechnicalAnalyzer
 
 
-def test_selected_board_and_stock_analysis(tmp_path, monkeypatch):
+def test_selected_board_and_stock_analysis(tmp_path, monkeypatch, local_web_client):
     app_file = tmp_path / 'app.py'
     copyfile(Path(__file__).resolve().parents[1] / 'app.py', app_file)
     monkeypatch.chdir(tmp_path)

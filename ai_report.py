@@ -5,6 +5,7 @@ AI 研究報告模組 — Phase 1
 import subprocess
 import json
 import logging
+from html import escape
 import os
 import re
 
@@ -18,7 +19,11 @@ from claude_cli import WEB_EFFORT, WEB_MODEL, run_claude
 # （`00981A` 的 isdigit() 是 False）被當美股，整份報告的台股專屬區塊
 # （法人 / 融資 / 集保 / 月營收）全部拿不到。刻意匯入 `is_tw` 而非 `is_us`：
 # 各函式內部的區域變數就叫 `is_us`，同名會變成 UnboundLocalError。
-from ticker_market import is_tw
+from ticker_market import has_tw_suffix, is_tw, tw_core
+from report_library import (
+    delete_report, get_report_filepath, list_reports_for_ticker, load_report_content,
+    load_report_index, save_report, save_report_html,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -383,13 +388,13 @@ def _build_fundamental_data(fund_data, ticker):
 
             em = calculate_extra_metrics_us(ticker, mc) if mc > 0 else None
             if em:
-                if em.get('roic'):
-                    lines.append(f"ROIC: {_safe_val(em['roic']*100, '.1f')}%")
-                if em.get('fcf_yield'):
-                    lines.append(f"FCF Yield: {_safe_val(em['fcf_yield']*100, '.1f')}%")
+                if em.get('roic') is not None:
+                    lines.append(f"ROIC: {_safe_val(em['roic'], '.1f')}%")
+                if em.get('fcf_yield') is not None:
+                    lines.append(f"FCF Yield: {_safe_val(em['fcf_yield'], '.1f')}%")
         else:
             from piotroski import calculate_all
-            stock_id = ticker.replace('.TW', '')
+            stock_id = tw_core(ticker)
             mc_str = fund_data.get('Market Cap', '0') if fund_data else '0'
             mc = _parse_market_cap(mc_str)
 
@@ -425,11 +430,11 @@ def _build_fundamental_data(fund_data, ticker):
 
             em = all_result.get('extra') if all_result else None
             if em:
-                if em.get('roic'):
+                if em.get('roic') is not None:
                     lines.append(f"ROIC: {_safe_val(em['roic'], '.1f')}%")
                 if em.get('fcf') is not None:
                     lines.append(f"FCF: {em['fcf']:,.0f}")
-                if em.get('fcf_yield'):
+                if em.get('fcf_yield') is not None:
                     lines.append(f"FCF Yield: {_safe_val(em['fcf_yield'], '.1f')}%")
                 if em.get('current_ratio'):
                     lines.append(f"Current Ratio: {_safe_val(em['current_ratio'])}")
@@ -442,7 +447,7 @@ def _build_fundamental_data(fund_data, ticker):
         try:
             from dividend_revenue import RevenueTracker
             rt = RevenueTracker()
-            stock_id = ticker.replace('.TW', '')
+            stock_id = tw_core(ticker)
             rev_df = rt.get_monthly_revenue(stock_id, months=12)
             if rev_df is not None and not rev_df.empty:
                 lines.append(f"\n月營收趨勢 (近 12 月):")
@@ -493,12 +498,12 @@ def _parse_market_cap(mc_str):
 
 
 def _build_value_score(ticker, fund_data, df_day):
-    """[VALUE_SCORE] ValueScreener 5 維評分 (估值/體質/營收/技術轉折/聰明錢)"""
+    """[VALUE_SCORE] ValueScreener 的權重與分項評分"""
     try:
         from value_screener import ValueScreener
 
         is_us = bool(ticker) and not is_tw(ticker)
-        stock_id = ticker if is_us else ticker.replace('.TW', '')
+        stock_id = ticker if is_us else tw_core(ticker)
 
         # 從現有數據組裝 market_row
         close = 0
@@ -542,11 +547,10 @@ def _build_value_score(ticker, fund_data, df_day):
         lines = []
         lines.append(f"綜合分數: {_safe_val(result.get('value_score', 0), '.1f')} / 100")
         scores = result.get('scores', {})
-        lines.append(f"  估值 (30%): {_safe_val(scores.get('valuation', 0), '.1f')}")
-        lines.append(f"  體質 (25%): {_safe_val(scores.get('quality', 0), '.1f')}")
-        lines.append(f"  營收 (15%): {_safe_val(scores.get('revenue', 0), '.1f')}")
-        lines.append(f"  技術轉折 (15%): {_safe_val(scores.get('technical', 0), '.1f')}")
-        lines.append(f"  聰明錢 (15%): {_safe_val(scores.get('smart_money', 0), '.1f')}")
+        for key, label in (('valuation', '估值'), ('quality', '體質'), ('revenue', '營收'),
+                           ('technical', '技術轉折'), ('smart_money', '聰明錢'), ('gm_qoq', '毛利率季變動')):
+            weight = screener.config[f'weight_{key}']
+            lines.append(f"  {label} ({weight:.0%}): {_safe_val(scores.get(key), '.1f')}")
 
         details = result.get('details', [])
         if details:
@@ -587,7 +591,7 @@ def _build_forward_guidance_context(ticker, max_events: int = 4) -> str:
     is_us = bool(ticker) and not is_tw(ticker)
     if is_us:
         return "N/A (earnings_schema 目前只覆蓋台股)"
-    stock_id = ticker.replace('.TW', '').replace('.TWO', '').strip()
+    stock_id = tw_core(ticker)
     try:
         import pandas as pd
         from pathlib import Path as _P
@@ -649,7 +653,7 @@ def _build_news_evidence_context(ticker, max_items: int = 5, lookback_days: int 
     is_us = bool(ticker) and not is_tw(ticker)
     if is_us:
         return ""
-    stock_id = ticker.replace('.TW', '').replace('.TWO', '').strip()
+    stock_id = tw_core(ticker)
     try:
         import pandas as pd
         from pathlib import Path as _P
@@ -724,7 +728,7 @@ def _build_material_events_context(ticker, lookback_days: int = 90, max_items: i
     is_us = bool(ticker) and not is_tw(ticker)
     if is_us:
         return ""
-    stock_id = ticker.replace('.TW', '').replace('.TWO', '').strip()
+    stock_id = tw_core(ticker)
     try:
         import pandas as pd
         from pathlib import Path as _P
@@ -782,7 +786,7 @@ def _build_theme_momentum_context(ticker, lookback_days: int = 7) -> str:
     is_us = bool(ticker) and not is_tw(ticker)
     if is_us:
         return ""
-    stock_id = ticker.replace('.TW', '').replace('.TWO', '').strip()
+    stock_id = tw_core(ticker)
     try:
         import pandas as pd
         from pathlib import Path as _P
@@ -833,7 +837,7 @@ def _build_news_flow_alert_context(ticker, lookback_days: int = 14) -> str:
     is_us = bool(ticker) and not is_tw(ticker)
     if is_us:
         return "N/A (news_flow_anomaly 目前只覆蓋台股)"
-    stock_id = ticker.replace('.TW', '').replace('.TWO', '').strip()
+    stock_id = tw_core(ticker)
     try:
         import pandas as pd
         from pathlib import Path as _P
@@ -885,7 +889,7 @@ def _build_analyst_targets_context(ticker, days: int = 30, max_items: int = 10) 
     is_us = bool(ticker) and not is_tw(ticker)
     if is_us:
         return "N/A (analyst_targets 目前只覆蓋台股)"
-    stock_id = ticker.replace('.TW', '').replace('.TWO', '').strip()
+    stock_id = tw_core(ticker)
     try:
         import pandas as pd
         from pathlib import Path as _P
@@ -907,13 +911,12 @@ def _build_analyst_targets_context(ticker, days: int = 30, max_items: int = 10) 
 
         # yfinance mean for outlier check
         yf_mean = None
+        yf_currency = ''
         try:
             import yfinance as yf
-            yticker = f"{stock_id}.TW"
-            info = yf.Ticker(yticker).info
-            if not info.get('targetMeanPrice'):
-                info = yf.Ticker(f"{stock_id}.TWO").info
+            _, info = _analyst_ticker_info(ticker, yf)
             yf_mean = info.get('targetMeanPrice')
+            yf_currency = str(info.get('currency') or '').upper()
         except Exception:
             pass
 
@@ -921,20 +924,22 @@ def _build_analyst_targets_context(ticker, days: int = 30, max_items: int = 10) 
 
         lines = [f"近 {days} 天券商目標價抽取 (Tier 2 from news, source: moneylink/cnyes/UDN):"]
         if yf_mean:
-            lines.append(f"yfinance 共識 mean = {yf_mean:.0f} 元 (參考)")
+            lines.append(f"yfinance 共識 mean = {yf_mean:g} {yf_currency or '幣別未明'} (參考)")
 
         for _, row in sub.iterrows():
             d = row['date'].strftime('%Y-%m-%d') if pd.notna(row['date']) else '?'
-            broker = str(row.get('broker', ''))[:20]
+            broker = str(row.get('broker') or '').strip()[:20] or '報導未具名券商'
             price = float(row.get('target_price', 0) or 0)
             rating = str(row.get('rating', '') or '').strip()
+            unit = str(row.get('currency') or '').strip().upper()
             outlier = ''
-            if yf_mean and yf_mean > 0:
+            if yf_mean and yf_mean > 0 and unit in {'TWD', 'USD'} and unit == yf_currency:
                 deviation = abs(price - yf_mean) / yf_mean
                 if deviation > 0.30:
                     outlier = f' [outlier {deviation*100:+.0f}% vs共識]'
             rating_str = f' ({rating})' if rating else ''
-            lines.append(f"  [{d}] {broker} 目標 {price:.0f} 元{rating_str}{outlier}")
+            label = unit if unit in {'TWD', 'USD'} else '幣別未明'
+            lines.append(f"  [{d}] {broker} 目標 {price:g} {label}{rating_str}{outlier}")
 
         return "\n".join(lines)
     except Exception as e:
@@ -953,7 +958,7 @@ def _build_earnings_calendar_context(ticker, past_n: int = 4, future_n: int = 1)
     is_us = bool(ticker) and not is_tw(ticker)
     if is_us:
         return "N/A (earnings_calendar 目前只覆蓋台股)"
-    stock_id = ticker.replace('.TW', '').replace('.TWO', '').strip()
+    stock_id = tw_core(ticker)
     try:
         import pandas as pd
         from pathlib import Path as _P
@@ -1277,25 +1282,30 @@ def _build_news_data(ticker, fund_data):
         return f"N/A (news fetch failed: {e})"
 
 
+def _analyst_ticker_info(ticker, yf):
+    if not is_tw(ticker) or has_tw_suffix(ticker):
+        instrument = yf.Ticker(ticker)
+        return instrument, instrument.info
+
+    symbol = tw_core(ticker)
+    for suffix in ('.TW', '.TWO'):
+        instrument = yf.Ticker(f'{symbol}{suffix}')
+        try:
+            info = instrument.info
+        except Exception:
+            if suffix == '.TW':
+                continue
+            raise
+        if info.get('targetMeanPrice') or suffix == '.TWO':
+            return instrument, info
+
+
 def _build_analyst_consensus(ticker):
     """[ANALYST_CONSENSUS] Analyst target prices, EPS estimates, ratings from yfinance."""
     try:
         import yfinance as yf
 
-        # Determine proper Yahoo ticker
-        is_us = bool(ticker) and not is_tw(ticker)
-        if is_us:
-            yticker = ticker
-        else:
-            stock_id = ticker.replace('.TW', '').replace('.TWO', '')
-            # Try .TW first, then .TWO
-            yticker = f"{stock_id}.TW"
-            t = yf.Ticker(yticker)
-            if not t.info.get('targetMeanPrice'):
-                yticker = f"{stock_id}.TWO"
-
-        t = yf.Ticker(yticker)
-        info = t.info
+        t, info = _analyst_ticker_info(ticker, yf)
 
         lines = []
 
@@ -1401,7 +1411,7 @@ def _build_theme_context(ticker):
         empty_msg = "本檔無題材標記（不在 sector_tags_us.json 名單）。"
     else:
         market = 'tw'
-        stock_id = ticker.replace('.TW', '').replace('.TWO', '').strip()
+        stock_id = tw_core(ticker)
         theme_file = 'sector_tags_manual.json'
         empty_msg = "本檔無 AI era 主流題材標記（不在 sector_tags_manual.json 140 ticker 名單）。"
 
@@ -1533,7 +1543,7 @@ def _build_dcf_panel_context(ticker):
     is_us = not is_tw(ticker)
     if is_us:
         return "N/A (DCF panel 目前只支援台股 FinMind 來源)"
-    stock_id = ticker.replace('.TW', '')
+    stock_id = tw_core(ticker)
     try:
         from tools.dcf_calculator import compute_panel, format_panel_text
         panel = compute_panel(stock_id)
@@ -1558,7 +1568,7 @@ def _build_sentiment_context(ticker, chip_data=None):
     is_us = bool(ticker) and not is_tw(ticker)
     if is_us:
         return "N/A (sentiment module 目前只支援台股)"
-    stock_id = ticker.replace('.TW', '').replace('.TWO', '').strip()
+    stock_id = tw_core(ticker)
     try:
         from market_sentiment import get_sentiment_divergence
         d = get_sentiment_divergence(stock_id, chip_data=chip_data)
@@ -1611,7 +1621,7 @@ def _build_news_themes_context(ticker):
     is_us = bool(ticker) and not is_tw(ticker)
     if is_us:
         return "N/A (news theme parquet 目前只覆蓋台股)"
-    stock_id = ticker.replace('.TW', '').replace('.TWO', '').strip()
+    stock_id = tw_core(ticker)
     try:
         import pandas as pd
         from pathlib import Path as _P
@@ -1683,7 +1693,7 @@ def _build_peer_data(ticker, fund_data):
             result = get_us_peer_comparison(ticker)
         else:
             from peer_comparison import get_tw_peer_comparison, format_peer_comparison
-            stock_id = ticker.replace('.TW', '')
+            stock_id = tw_core(ticker)
             result = get_tw_peer_comparison(stock_id)
 
         return format_peer_comparison(result)
@@ -1749,7 +1759,7 @@ def _build_law_transcript_rag(ticker, fund_data=None):
     if is_us:
         return "N/A (RAG 目前只覆蓋台股 top 300 法說會 PDFs)"
 
-    stock_id = ticker.replace('.TW', '').replace('.TWO', '').strip()
+    stock_id = tw_core(ticker)
 
     if not _ensure_rag_resources():
         return "N/A (RAG resources 載入失敗，可能 chromadb 未建或 model 未下載)"
@@ -1871,7 +1881,7 @@ def assemble_prompt(ticker, report, chip_data, us_chip_data, fund_data, df_day):
                 break
 
     is_us = bool(ticker) and not is_tw(ticker)
-    stock_id = ticker.replace('.TW', '') if not is_us else ticker
+    stock_id = tw_core(ticker) if not is_us else ticker
 
     full_prompt = f"""{system_prompt}
 
@@ -1974,7 +1984,7 @@ def _build_macro_context(ticker):
                 lines.append(
                     f"大盤位階 (as of {str(r['date'])[:10]}): 台股 PE {r['tw_market_pe']:.1f} / "
                     f"PB {r['tw_market_pb']:.2f} / 殖利率 {r['tw_market_yield']:.2f}% / "
-                    f"巴菲特指標百分位 {r['buffett_rank_tw']:.0f}%ile (越高=越貴)")
+                    f"加權指數近十年百分位 P{r['buffett_rank_tw']:.0f}")
         # 廣度
         bp = repo / 'data' / 'breadth' / 'tw_breadth.parquet'
         if bp.exists():
@@ -1991,8 +2001,16 @@ def _build_macro_context(ticker):
             rs = pd.read_parquet(rp).tail(1)
             if not rs.empty:
                 r = rs.iloc[0]
+                data_date = pd.to_datetime(r.get('data_date'), errors='coerce')
+                captured = pd.to_datetime(r.get('date'), errors='coerce')
+                if pd.notna(data_date):
+                    date_label = f"交易日 {data_date:%Y-%m-%d}"
+                elif pd.notna(captured):
+                    date_label = f"擷取日 {captured:%Y-%m-%d}，交易日未知"
+                else:
+                    date_label = "交易日未知"
                 lines.append(
-                    f"系統性風險燈 (as of {str(r['date'])[:10]}): 綜合分 {r['composite']:.0f}/100, "
+                    f"系統性風險燈 ({date_label}): 綜合分 {r['composite']:.0f}/100, "
                     f"燈號={r['zone']} (green/yellow/red；越高=越過熱、系統性回檔風險越大)")
         if not lines:
             return ''
@@ -2076,7 +2094,7 @@ def assemble_dashboard_prompt(ticker, report, chip_data, us_chip_data, fund_data
                 stock_name = str(val)
                 break
 
-    stock_id = ticker.replace('.TW', '') if not is_us else ticker
+    stock_id = tw_core(ticker) if not is_us else ticker
 
     # 有並行研究底稿時，提示主代理優先採用 (避免重複查同樣的東西)
     research_note = ""
@@ -2183,6 +2201,8 @@ def render_html_from_claude_output(ticker, raw_output):
         logger.error("First 1000 chars of output: %s", json_text[:1000])
         return False, f"Claude 回傳的 JSON 格式錯誤: {e}\n\n前 1000 字:\n{json_text[:1000]}", None
 
+    if not isinstance(data, dict) or not isinstance(data.get('meta'), dict):
+        return False, "報告 JSON 必須包含 meta 物件", None
     required = ['meta', 'summary', 'technical', 'chip', 'valuation', 'bull_bear']
     missing = [k for k in required if k not in data]
     if missing:
@@ -2193,12 +2213,34 @@ def render_html_from_claude_output(ticker, raw_output):
         return False, "HTML 模板載入失敗", data
 
     meta = data.get('meta', {})
-    title = f"{meta.get('ticker', ticker)} {meta.get('name', '')} 研究報告"
-    html = template.replace('__TITLE__', title)
-    html = html.replace('__REPORT_JSON__', json.dumps(data, ensure_ascii=False))
+    title = escape(f"{meta.get('ticker', ticker)} {meta.get('name', '')} 研究報告")
+    # HTML parses the script element before JavaScript parses the serialized object.
+    payload = json.dumps(data, ensure_ascii=False).replace('<', '\\u003c')
+    html = template.replace('__TITLE__', title).replace('__REPORT_JSON__', payload)
 
     logger.info("HTML dashboard rendered for %s (%d bytes)", ticker, len(html))
     return True, html, data
+
+
+def import_dashboard_report(ticker, pasted):
+    """Accept the exported prompt's JSON or a complete standalone HTML page."""
+    text = (pasted or '').strip()
+    if not text:
+        raise ValueError("請先貼上報告內容")
+    fence = re.fullmatch(r'```(?:html|json)?\s*\n(.*?)\n```', text, re.DOTALL | re.IGNORECASE)
+    if fence:
+        text = fence.group(1).strip()
+    if re.match(r'(?:<!doctype\s+html\b[^>]*>\s*)?<html\b', text, re.I):
+        if not re.search(r'</html\s*>\s*$', text, re.I):
+            raise ValueError("HTML 報告缺少結尾標籤")
+        return save_report_html(ticker, text)
+    ok, html, data = render_html_from_claude_output(ticker, text)
+    if not ok:
+        raise ValueError(html)
+    report_ticker = data['meta'].get('ticker')
+    if not isinstance(report_ticker, str) or not report_ticker.strip():
+        raise ValueError("JSON 的 meta.ticker 缺少股票代號")
+    return save_report_html(report_ticker, html, json_data=data)
 
 
 def generate_report_html(ticker, report, chip_data, us_chip_data, fund_data, df_day,
@@ -2242,187 +2284,6 @@ def generate_report_html(ticker, report, chip_data, us_chip_data, fund_data, df_
     except Exception as e:
         logger.error("HTML report generation failed: %s", e, exc_info=True)
         return False, f"生成失敗: {e}", None
-
-
-# ================================================================
-# Report Library — Save / Load / List
-# ================================================================
-
-_REPORTS_DIR = os.path.join(os.path.dirname(__file__), 'data', 'ai_reports')
-_INDEX_PATH = os.path.join(_REPORTS_DIR, 'index.json')
-
-
-def _ensure_reports_dir():
-    os.makedirs(_REPORTS_DIR, exist_ok=True)
-
-
-def save_report(ticker, content, trigger_score=None, trend_score=None, value_score=None):
-    """
-    Save a markdown report to the library.
-
-    Returns:
-        str: report_id
-    """
-    _ensure_reports_dir()
-
-    now = datetime.now()
-    report_id = f"{ticker}_{now.strftime('%Y%m%d_%H%M%S')}"
-    filename = f"{report_id}.md"
-    filepath = os.path.join(_REPORTS_DIR, filename)
-
-    # Save markdown content
-    with open(filepath, 'w', encoding='utf-8') as f:
-        f.write(content)
-
-    # Update index
-    index = load_report_index()
-    index.append({
-        'report_id': report_id,
-        'ticker': ticker,
-        'date': now.strftime('%Y-%m-%d'),
-        'time': now.strftime('%H:%M:%S'),
-        'filename': filename,
-        'format': 'md',
-        'trigger_score': trigger_score,
-        'trend_score': trend_score,
-        'value_score': value_score,
-    })
-
-    with open(_INDEX_PATH, 'w', encoding='utf-8') as f:
-        json.dump(index, f, ensure_ascii=False, indent=2)
-
-    logger.info("Report saved: %s", report_id)
-    return report_id
-
-
-def save_report_html(ticker, html_content, trigger_score=None, trend_score=None,
-                     value_score=None, json_data=None):
-    """
-    Save an HTML dashboard report to the library.
-    選擇性把 JSON 原始資料一併保存（sidecar .json，利於日後換模板重新渲染）。
-
-    Returns:
-        str: report_id
-    """
-    _ensure_reports_dir()
-
-    now = datetime.now()
-    report_id = f"{ticker}_{now.strftime('%Y%m%d_%H%M%S')}"
-    filename = f"{report_id}.html"
-    filepath = os.path.join(_REPORTS_DIR, filename)
-
-    with open(filepath, 'w', encoding='utf-8') as f:
-        f.write(html_content)
-
-    # Sidecar JSON (便於重新渲染 / 版本比對)
-    if json_data is not None:
-        try:
-            json_path = os.path.join(_REPORTS_DIR, f"{report_id}.json")
-            with open(json_path, 'w', encoding='utf-8') as f:
-                json.dump(json_data, f, ensure_ascii=False, indent=2)
-        except Exception as _e:
-            logger.warning("Sidecar JSON save failed: %s", _e)
-
-    index = load_report_index()
-    index.append({
-        'report_id': report_id,
-        'ticker': ticker,
-        'date': now.strftime('%Y-%m-%d'),
-        'time': now.strftime('%H:%M:%S'),
-        'filename': filename,
-        'format': 'html',
-        'trigger_score': trigger_score,
-        'trend_score': trend_score,
-        'value_score': value_score,
-    })
-
-    with open(_INDEX_PATH, 'w', encoding='utf-8') as f:
-        json.dump(index, f, ensure_ascii=False, indent=2)
-
-    logger.info("HTML Report saved: %s", report_id)
-    return report_id
-
-
-def load_report_index():
-    """Load the report index (list of metadata dicts)."""
-    if os.path.exists(_INDEX_PATH):
-        try:
-            with open(_INDEX_PATH, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except Exception as e:
-            logger.warning("Report index load failed (%s): %s: %s. Falling back to empty index.",
-                           _INDEX_PATH, type(e).__name__, e)
-    return []
-
-
-def load_report_content(report_id):
-    """
-    Load a report's content by report_id. 支援 .md 與 .html 兩種格式。
-    會優先從 index 查 filename，查不到再 fallback 用副檔名猜測。
-    """
-    # 優先查 index
-    index = load_report_index()
-    for r in index:
-        if r.get('report_id') == report_id:
-            filename = r.get('filename', f"{report_id}.md")
-            filepath = os.path.join(_REPORTS_DIR, filename)
-            if os.path.exists(filepath):
-                with open(filepath, 'r', encoding='utf-8') as f:
-                    return f.read()
-            break
-    # Fallback: 嘗試兩種副檔名
-    for ext in ('md', 'html'):
-        filepath = os.path.join(_REPORTS_DIR, f"{report_id}.{ext}")
-        if os.path.exists(filepath):
-            with open(filepath, 'r', encoding='utf-8') as f:
-                return f.read()
-    return None
-
-
-def get_report_filepath(report_id):
-    """回傳報告的絕對路徑（供『在瀏覽器開啟』功能使用）。"""
-    index = load_report_index()
-    for r in index:
-        if r.get('report_id') == report_id:
-            filename = r.get('filename', f"{report_id}.md")
-            filepath = os.path.join(_REPORTS_DIR, filename)
-            if os.path.exists(filepath):
-                return filepath
-            break
-    for ext in ('html', 'md'):
-        filepath = os.path.join(_REPORTS_DIR, f"{report_id}.{ext}")
-        if os.path.exists(filepath):
-            return filepath
-    return None
-
-
-def delete_report(report_id):
-    """Delete a report (both .md / .html / sidecar .json) from the library."""
-    for ext in ('md', 'html', 'json'):
-        filepath = os.path.join(_REPORTS_DIR, f"{report_id}.{ext}")
-        if os.path.exists(filepath):
-            try:
-                os.remove(filepath)
-            except Exception as _e:
-                logger.warning("Failed to remove %s: %s", filepath, _e)
-
-    index = load_report_index()
-    index = [r for r in index if r['report_id'] != report_id]
-    _ensure_reports_dir()
-    with open(_INDEX_PATH, 'w', encoding='utf-8') as f:
-        json.dump(index, f, ensure_ascii=False, indent=2)
-
-    logger.info("Report deleted: %s", report_id)
-
-
-def list_reports_for_ticker(ticker):
-    """List all reports for a specific ticker, newest first."""
-    index = load_report_index()
-    return sorted(
-        [r for r in index if r['ticker'] == ticker],
-        key=lambda x: x.get('date', '') + x.get('time', ''),
-        reverse=True,
-    )
 
 
 # ============================================================
@@ -2523,6 +2384,3 @@ def post_validate_numbers(report_md, action_plan, tolerance_pct=0.5):
         'note': (f'{len(unexpected)} drift number(s) in Section 8 三欄'
                  if unexpected else 'all verbatim'),
     }
-
-
-from datetime import datetime

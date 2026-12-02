@@ -12,5 +12,5 @@ echo.
 echo Starting StockAnalyzer... (log: app.log)
 echo Open http://localhost:8501 in your browser manually.
 set PYTHONUNBUFFERED=1
-streamlit run app.py >> app.log 2>&1
+streamlit run app.py --server.address 127.0.0.1 >> app.log 2>&1
 pause

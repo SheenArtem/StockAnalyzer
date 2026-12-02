@@ -68,20 +68,13 @@ def calculate_volume_profile(df, days=120, bins=50):
     
     return profile_df, poc_price
 
-_indicator_cache = {}  # {cache_key: df_with_indicators}
-
 def calculate_all_indicators(df):
     """
     核心運算引擎：計算所有技術指標
     包含：MA, BB, ATR, Ichimoku, RSI, KD, MACD, OBV, DMI
-    Memoized: 同一 df (相同長度+最後日期) 不重複計算
     """
-    # Memoize key: length + last date + last close
-    if not df.empty and isinstance(df.index, pd.DatetimeIndex):
-        cache_key = (len(df), str(df.index[-1]), round(df['Close'].iloc[-1], 2))
-        if cache_key in _indicator_cache:
-            logger.debug(f"Indicator cache hit: {cache_key}")
-            return _indicator_cache[cache_key]
+    # Each result belongs to this complete OHLCV series, including historical revisions.
+    df = df.copy()
 
     logger.debug("Calculating indicators (MA120/MA240 & Advanced Targets)")
     # 1. 基礎數據清洗
@@ -323,14 +316,6 @@ def calculate_all_indicators(df):
     if _mr_present:
         df['MeanRev_Composite'] = df[_mr_present].mean(axis=1)
 
-    # Store in memoize cache (keep max 20 entries to limit memory)
-    if not df.empty and isinstance(df.index, pd.DatetimeIndex):
-        cache_key = (len(df), str(df.index[-1]), round(df['Close'].iloc[-1], 2))
-        _indicator_cache[cache_key] = df
-        if len(_indicator_cache) > 20:
-            oldest = next(iter(_indicator_cache))
-            del _indicator_cache[oldest]
-
     return df
 
 # ==========================================
@@ -547,6 +532,9 @@ def fetch_from_finmind(stock_id, start_date=None, max_retries=3):
             })
 
             cols = ['Open', 'High', 'Low', 'Close', 'Volume']
+            if 'Trading_money' in df:
+                df['trading_value'] = pd.to_numeric(df['Trading_money'], errors='coerce')
+                cols.append('trading_value')
             df = df[cols].astype(float)
 
             return df
@@ -564,6 +552,36 @@ def fetch_from_finmind(stock_id, start_date=None, max_retries=3):
                 return pd.DataFrame()
     return pd.DataFrame()
 
+def _tw_index_prices(symbol, force_update):
+    """Prefer the maintained TAIEX history. Yahoo's index symbols take no exchange suffix."""
+    from pathlib import Path
+    from cache_manager import CACHE_DIR
+    from tw_calendar import expected_tw_data_date
+
+    official = pd.DataFrame()
+    path = Path(CACHE_DIR) / 'TAIEX_price.parquet'
+    if symbol == '^TWII' and path.is_file():
+        try:
+            data = pd.read_parquet(path)
+            data = data.loc[data['stock_id'].eq('TAIEX')].copy()
+            data['date'] = pd.to_datetime(data['date'], errors='raise')
+            cols = {'open': 'Open', 'max': 'High', 'min': 'Low', 'close': 'Close',
+                    'Trading_Volume': 'Volume'}
+            official = data.set_index('date')[list(cols)].rename(columns=cols).sort_index()
+            official = official[~official.index.duplicated(keep='last')].dropna()
+        except (OSError, ValueError, KeyError) as exc:
+            logger.warning('Cannot load TAIEX index history: %s', exc)
+    if not official.empty:
+        last = official.index[-1]
+        if not force_update and last.date() >= expected_tw_data_date(datetime.time(13, 45)):
+            return official
+        fresh = yf_history(symbol, start=last.date().isoformat(), auto_adjust=False, timeout=30)
+        if fresh.empty:
+            return official
+        return pd.concat([official, fresh.loc[fresh.index > last]])
+    return yf_history(symbol, period='10y', auto_adjust=False, timeout=30)
+
+
 def load_and_resample(source, force_update=False, *, latest_possible_session=None):
     """
     智慧數據載入器：
@@ -577,7 +595,11 @@ def load_and_resample(source, force_update=False, *, latest_possible_session=Non
     stock_meta = {'name': 'Unknown', 'sector': '', 'currency': ''}
 
     # 情境 A: 傳入的是股票代號 (字串)
-    if isinstance(source, str):
+    if isinstance(source, str) and source.strip().startswith('^') and is_tw(source):
+        ticker_name = source.strip().upper()
+        df_day = _tw_index_prices(ticker_name, force_update)
+        stock_meta = {'name': ticker_name, 'sector': '', 'currency': 'TWD'}
+    elif isinstance(source, str):
         raw_input = source.strip()
         
         # [CACHE] Initialize Cache Manager
@@ -663,6 +685,9 @@ def load_and_resample(source, force_update=False, *, latest_possible_session=Non
                  
                  # Concat
                  # Ensure no duplicates
+                 if is_tw(raw_input):
+                     from tools.tw_panel import retain_trading_value
+                     new_df = retain_trading_value(cached_df, new_df)
                  df_day = pd.concat([cached_df, new_df])
                  df_day = df_day[~df_day.index.duplicated(keep='last')]
                  df_day.sort_index(inplace=True)

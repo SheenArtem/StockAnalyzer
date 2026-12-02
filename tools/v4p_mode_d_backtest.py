@@ -51,10 +51,13 @@ from __future__ import annotations
 import argparse
 import numpy as np
 import pandas as pd
+import sys
 from pathlib import Path
 from dataclasses import dataclass, field
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from tools.quarterly_availability import read_market_journal
 VAL_SNAPSHOT = ROOT / 'data_cache/backtest/trade_journal_value_tw_snapshot.parquet'
 QM_SNAPSHOT = ROOT / 'data_cache/backtest/trade_journal_qm_tw.parquet'
 REV_PANEL = ROOT / 'data_cache/backtest/financials_revenue.parquet'
@@ -97,17 +100,16 @@ def load_twii_close() -> pd.Series:
 
 
 def load_qm() -> pd.DataFrame:
-    df = pd.read_parquet(QM_SNAPSHOT)
+    df = read_market_journal(QM_SNAPSHOT)
     df['week_end_date'] = pd.to_datetime(df['week_end_date'])
     df['stock_id'] = df['stock_id'].astype(str)
     return df
 
 
 def load_value() -> pd.DataFrame:
-    df = pd.read_parquet(VAL_SNAPSHOT)
+    df = read_market_journal(VAL_SNAPSHOT)
     df['week_end_date'] = pd.to_datetime(df['week_end_date'])
     df['stock_id'] = df['stock_id'].astype(str)
-    df['pb'] = df['pb'] / 10.0  # snapshot scale fix (既有 Step C' 同樣處理)
     return df
 
 

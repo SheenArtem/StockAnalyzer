@@ -37,7 +37,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(r"c:\GIT\StockAnalyzer")
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from tools.quarterly_availability import read_market_journal
 JOURNAL = ROOT / "data_cache" / "backtest" / "trade_journal_qm_tw.parquet"
 OUT_MD = ROOT / "reports" / "vfg3_part1_regime_exit_mult.md"
 OUT_REGIME = ROOT / "reports" / "vfg3_part1_by_regime.csv"
@@ -610,7 +612,7 @@ def write_report(df, versions_df, regime_grid_df, wf_df, decision):
 
 def main():
     print("[1/4] loading trade_journal...")
-    df = pd.read_parquet(JOURNAL)
+    df = read_market_journal(JOURNAL)
     before = len(df)
     df = df.dropna(subset=["weekly_ma20", "atr_pct", "fwd_20d",
                            "fwd_20d_max", "fwd_20d_min", "regime"])

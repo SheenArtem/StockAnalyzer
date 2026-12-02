@@ -14,6 +14,7 @@ import logging
 from pathlib import Path
 
 import pandas as pd
+import pyarrow.parquet as pq
 import streamlit as st
 
 from workspace_ui import section_nav
@@ -38,10 +39,10 @@ def _compute_weekly_turnover(top_n: int = 30):
 
     # ohlcv_tw 只有 OHLCV (無 stock_name)；股名一律從 universe 補
     # (2026-06-14 修：原讀 stock_name 欄會 ArrowInvalid 害整個 tab crash)
-    df = pd.read_parquet(
-        OHLCV_PARQUET,
-        columns=['stock_id', 'date', 'Close', 'Volume'],
-    )
+    columns = ['stock_id', 'date', 'Close', 'Volume']
+    if 'trading_value' in pq.read_schema(OHLCV_PARQUET).names:
+        columns.append('trading_value')
+    df = pd.read_parquet(OHLCV_PARQUET, columns=columns)
     df['date'] = pd.to_datetime(df['date'])
     df['stock_id'] = df['stock_id'].astype(str)
 
@@ -61,7 +62,10 @@ def _compute_weekly_turnover(top_n: int = 30):
     sub = df[df['date'].isin(window)].copy()
     if sub.empty:
         return None, None
-    sub['turnover'] = sub['Close'] * sub['Volume']
+    actual = pd.to_numeric(sub.get('trading_value', pd.Series(index=sub.index, dtype=float)),
+                           errors='coerce')
+    valid = actual.ge(0) & actual.lt(float('inf')) & (actual.gt(0) | sub.Volume.eq(0))
+    sub['turnover'] = actual.where(valid, sub['Close'] * sub['Volume'])
     grouped = sub.groupby('stock_id', as_index=False).agg(
         weekly_volume=('Volume', 'sum'),
         weekly_turnover=('turnover', 'sum'),
@@ -96,11 +100,11 @@ def _compute_weekly_turnover(top_n: int = 30):
 
     keep = ['stock_id', 'stock_name', 'days', 'weekly_amount_b', 'weekly_volume_lots']
     top_amount = (
-        grouped.sort_values('weekly_amount_b', ascending=False).head(top_n)[keep].reset_index(drop=True)
+        grouped.sort_values('weekly_turnover', ascending=False).head(top_n)[keep].reset_index(drop=True)
     )
     top_amount.insert(0, 'rank', range(1, len(top_amount) + 1))
     top_volume = (
-        grouped.sort_values('weekly_volume_lots', ascending=False).head(top_n)[keep].reset_index(drop=True)
+        grouped.sort_values('weekly_volume', ascending=False).head(top_n)[keep].reset_index(drop=True)
     )
     top_volume.insert(0, 'rank', range(1, len(top_volume) + 1))
 
@@ -110,6 +114,7 @@ def _compute_weekly_turnover(top_n: int = 30):
         'window_end': window[-1],
         'window_days': len(window),
         'universe_size': len(grouped),
+        'estimated_amount': not valid.all(),
     }
     return metadata, {'amount': top_amount, 'volume': top_volume}
 
@@ -241,6 +246,10 @@ def render_market_scan():
                 f"**{_w_start} 至 {_w_end}** · {_to_md['window_days']} 個交易日 · "
                 f"{_to_md['universe_size']} 檔普通股（排除 ETF 與權證）"
             )
+            estimated = _to_md['estimated_amount']
+            amount_label = '估計週成交額(億)' if estimated else '週成交額(億)'
+            if estimated:
+                st.caption("缺少交易所成交金額的資料，以當日收盤價乘成交股數估算。")
 
             # 兩榜顯示完整排行，表格內可捲動。
             _df_amt = _to_results['amount'].copy()
@@ -252,17 +261,17 @@ def render_market_scan():
                 'ID': st.column_config.TextColumn(width='small'),
                 '名稱': st.column_config.TextColumn(width='medium'),
                 '交易日': st.column_config.NumberColumn(width='small'),
-                '週成交額(億)': st.column_config.NumberColumn(format="%.1f"),
+                amount_label: st.column_config.NumberColumn(format="%.1f"),
                 '週成交量(張)': st.column_config.NumberColumn(format="%,d"),
             }
             _col_cfg_vol = dict(_col_cfg_amt)
 
             _ms_col_a, _ms_col_b = st.columns(2)
             with _ms_col_a:
-                st.markdown("**💰 週成交金額 Top 30**")
+                st.markdown("**💰 估計週成交金額 Top 30**" if estimated else "**💰 週成交金額 Top 30**")
                 _disp_amt = _df_amt[['rank', 'stock_id', 'stock_name', 'days',
                                      'weekly_amount_b', 'weekly_volume_lots']].copy()
-                _disp_amt.columns = ['#', 'ID', '名稱', '交易日', '週成交額(億)', '週成交量(張)']
+                _disp_amt.columns = ['#', 'ID', '名稱', '交易日', amount_label, '週成交量(張)']
                 st.dataframe(_disp_amt, hide_index=True, width='stretch',
                              column_config=_col_cfg_amt,
                              height=min(455, 35 * (len(_disp_amt) + 1) + 3))
@@ -270,7 +279,7 @@ def render_market_scan():
                 st.markdown("**📦 週成交張數 Top 30**")
                 _disp_vol = _df_vol[['rank', 'stock_id', 'stock_name', 'days',
                                      'weekly_volume_lots', 'weekly_amount_b']].copy()
-                _disp_vol.columns = ['#', 'ID', '名稱', '交易日', '週成交量(張)', '週成交額(億)']
+                _disp_vol.columns = ['#', 'ID', '名稱', '交易日', '週成交量(張)', amount_label]
                 st.dataframe(_disp_vol, hide_index=True, width='stretch',
                              column_config=_col_cfg_vol,
                              height=min(455, 35 * (len(_disp_vol) + 1) + 3))

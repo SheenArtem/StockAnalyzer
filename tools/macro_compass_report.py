@@ -118,7 +118,7 @@ def collect_context() -> str:
 
     # Valuation (Buffett US/TW) -- 專案 IC 最強單一特徵 (buffett_indicator_us 60d IC -0.371)
     val = _safe_read_parquet(DATA / "macro" / "valuation_panel.parquet")
-    lines.append("### B. 估值 (Buffett US/TW + 台股 PE/PB/殖利率, 2011-2026)")
+    lines.append("### B. 估值 (S&P 500 指數／GDP、加權指數位階、台股 PE/PB/殖利率, 2011-2026)")
     if val is not None and not val.empty:
         val = val.sort_values('date').reset_index(drop=True)
         lines.append(f"資料日期 last={val['date'].iloc[-1]}")
@@ -283,7 +283,10 @@ def collect_context() -> str:
 
     # Sentiment 既有
     pcr = _safe_read_parquet(DATA / "sentiment" / "pcr_history.parquet")
-    if pcr is not None and not pcr.empty and 'pcr_oi' in pcr.columns:
+    if pcr is not None and not pcr.empty:
+        pcr = pcr.rename(columns={raw: label for raw, label in
+                                  [('pc_ratio_oi', 'pcr_oi'), ('pc_ratio_volume', 'pcr_volume')]
+                                  if label not in pcr.columns}).sort_index()
         lines.append("### H. 情緒/期權 (pcr_history)")
         for col in ['pcr_oi', 'pcr_volume']:
             if col in pcr.columns:
@@ -510,7 +513,7 @@ def build_prompt(context: str, fmt: str = "html", user_focus: Optional[str] = No
 【面板權威序列清單 — 以下為面板已涵蓋的結構型序列，請以面板數值為準，不要用網路數字覆蓋或重新查證（這些網路抓反而較不可靠）】
 上方面板 A-K 已涵蓋：
 - 美國 macro/信用/流動性：HY OAS、CCC 級 OAS、IG 投資級公司債 OAS(BAMLC0A0CM)、殖利率曲線(10Y-2Y/10Y-3M)、DXY、USDJPY、USDTWD、VIX、芝加哥 NFCI/ANFCI、聖路易 FSI、失業率/初請/消費信心/耐久財、Fed 資產負債表、RRP/TGA/SOFR + 淨流動性(net_liquidity)、銀行存準餘額(WRESBAL)、IORB + SOFR-IORB 利差、10年實質殖利率(DFII10)、10年通膨預期 breakeven(T10YIE)
-- 估值：美股 Buffett 指標+rank、台股估值(指數 proxy)+rank、台股大盤 PE/PB/殖利率、盈餘殖利率(1/PE)
+- 估值：S&P 500 指數／GDP 代理值與百分位、台股加權指數與百分位、台股大盤 PE/PB/殖利率、盈餘殖利率(1/PE)
 - 台股廣度：漲跌家數、ADL、McClellan、上漲量/下跌量比、廣度衝力、52週新高低、站上 50/200 日均線比例、個股平均相關性/報酬離散度(20日)
 - 機構/籌碼：借券餘額、融資/指數比 z-score、券資比、PCR-OI/Volume、外資台指期淨 OI、外資持股、外資現貨日買賣超(當日+5/20日累積)、投信買賣超、選擇權集中度
 - 風險偏好/波動：HYG/LQD、長債/股票比(TLT/SPY)、MOVE、EEM/SPY、VIX 期限結構(VIX3M)、SKEW、VVIX、OVX、銅金比(HG/GC,成長代理)、原油價格(CL=WTI)
@@ -532,9 +535,9 @@ def build_prompt(context: str, fmt: str = "html", user_focus: Optional[str] = No
 - CNH/CNY 即期匯率：已做 IC 驗證 vs TWII = marginal/fail（線性 |IC|=0.04<0.10、sign 跨期間反轉、去除 2018+2022 事件後 IC 崩 62%）；僅極端尾端(RMB 急貶)對台股崩跌有凸性但 fragile；且真 offshore CNH 無免費 daily 源(yfinance CNH=X 壞、FRED DEXCHUS 阻塞，只剩 onshore CNY proxy)。不採用
 
 【指標領先性分類（本系統已做 IC 驗證，請據此區分「預警」與「確認」）】
-- 真領先（1-4 週 lead，可作預警）：美股 Buffett 估值(~10d)、長債/股票比 TLT/SPY(~3d)、美耐久財 YoY(~1d)、聖路易 FSI(~12d)、融資比 z-score(~13d)、外資持股 4 週變化(~16d)
+- 真領先（1-4 週 lead，可作預警）：S&P 500 指數／GDP 代理值(~10d)、長債/股票比 TLT/SPY(~3d)、美耐久財 YoY(~1d)、聖路易 FSI(~12d)、融資比 z-score(~13d)、外資持股 4 週變化(~16d)
 - 同步（lag≈0，只能「確認」當下狀態，不可當「即將發生」的領先訊號）：VIX、殖利率曲線、漲跌家數、McClellan、ADL、廣度衝力、PCR
-- 慢速領先（30-60d）：HY OAS、台股 Buffett、Fed 資產負債表
+- 慢速領先（30-60d）：HY OAS、台股加權指數位階、Fed 資產負債表
 - 未經 IC 驗證（informational，僅供研判背景，勿當成已驗證的領先訊號）：SOX/Nasdaq 位階與對台股相對強弱、TSM ADR 溢價、台指期(全)夜盤隔夜 gap、外資現貨流量、SKEW/VVIX/OVX、機構撤退 A-E 燈號（註：SKEW 在台股經 IC 驗證為反向，高 SKEW 不等於跌深）
 → 情境推演的觸發條件請優先押在「真領先」指標；同步指標只用來描述當下，不要寫成預測未來的領先警訊。
 

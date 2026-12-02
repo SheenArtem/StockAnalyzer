@@ -69,32 +69,35 @@ REM ============================================================
 cd /d C:\GIT\StockAnalyzer
 
 set PYTHONIOENCODING=utf-8
+set "SA_JOB_LOG=macro_panels.log"
+set "SA_JOB_EXIT=0"
+set "SA_FAILED_STAGES="
 
 call :log "Macro panels dawn starting"
 
 call :log "[stage]ETF flows (HYG/JNK/LQD/TLT/SPY/MOVE/EEM/EMB/FXI/EWJ + HG/GC/CL commodities)"
-python tools\fetch_etf_flows.py >> macro_panels.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\fetch_etf_flows.py
 
 call :log "[stage]CNN Fear-Greed history (US sentiment; GitHub mirror + CNN endpoint top-up; offline IC panel)"
-python tools\fetch_cnn_fgi.py >> macro_panels.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\fetch_cnn_fgi.py
 
 call :log "[stage]Market cap panel (listed total mktcap + margin/mktcap pct)"
-python tools\build_market_cap_panel.py >> macro_panels.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\build_market_cap_panel.py
 
 call :log "[stage]Systemic chip panel (5-group aggregate, depends on above)"
-python tools\build_systemic_chip_panel.py >> macro_panels.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\build_systemic_chip_panel.py
 
 call :log "[stage]FRED macro panel (27 FRED CSV + ICE DXY; slowest, deliberately last)"
-python tools\fetch_fred_macro.py >> macro_panels.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\fetch_fred_macro.py
 
 call :log "[stage]Leadership panel (SOX+IXIC level/MA-dist + RS vs TWII + TSM ADR premium)"
-python tools\build_leadership_panel.py >> macro_panels.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\build_leadership_panel.py
 
 call :log "Macro panels dawn done"
 
-REM Best-effort: failures do not fail the task. Next-day evening + dawn
-REM will retry.
-exit /b 0
+REM Finish all stages and expose any failure to Task Scheduler.
+if not "%SA_JOB_EXIT%"=="0" call :log "[DEGRADED] Failed stages:%SA_FAILED_STAGES%"
+exit /b %SA_JOB_EXIT%
 
 REM ISO-8601 timestamped log line; %~1 = message (see AGENTS.md ASCII-only rule)
 :log

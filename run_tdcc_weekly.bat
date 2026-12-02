@@ -19,13 +19,16 @@ REM ============================================================
 cd /d C:\GIT\StockAnalyzer
 
 set PYTHONIOENCODING=utf-8
+set "SA_JOB_LOG=tdcc_weekly.log"
+set "SA_JOB_EXIT=0"
+set "SA_FAILED_STAGES="
 
 if exist tdcc_weekly_prev.log del tdcc_weekly_prev.log
 if exist tdcc_weekly.log ren tdcc_weekly.log tdcc_weekly_prev.log
 
 call :log "TDCC weekly download started"
 
-python tools/tdcc_shareholding.py >> tdcc_weekly.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools/tdcc_shareholding.py
 set PY_EXIT=%ERRORLEVEL%
 
 call :log "TDCC weekly download finished (exit=%PY_EXIT%)"
@@ -36,7 +39,7 @@ REM  Independent stage; runs even if TDCC failed (uses own data source)
 REM ============================================================
 call :log "Weekly chip report started"
 REM Discord push code removed entirely 2026-07-06 (was disabled since 2026-06-29).
-python tools/weekly_chip_report.py >> tdcc_weekly.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools/weekly_chip_report.py
 set CHIP_EXIT=%ERRORLEVEL%
 call :log "Weekly chip report finished (exit=%CHIP_EXIT%)"
 
@@ -64,12 +67,13 @@ REM Foreign holding ratio for the 23 TW0050_FIXED_UNIVERSE tickers that
 REM systemic_chip Group A foreign_holding uses. These *_shareholding_chip.csv rode in
 REM the QM/Value scan (stopped 56dcc6c 2026-05-23) so froze; ~23 FinMind calls weekly.
 call :log "Foreign holding ratio (23-universe) refresh started"
-python tools/refresh_foreign_holding.py >> tdcc_weekly.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools/refresh_foreign_holding.py
 call :log "Foreign holding ratio refresh done"
 
 echo. >> tdcc_weekly.log
-REM Use TDCC exit code as final to preserve original schedule failure semantics
-exit /b %PY_EXIT%
+REM Return nonzero if any weekly stage failed.
+if not "%SA_JOB_EXIT%"=="0" call :log "[DEGRADED] Failed stages:%SA_FAILED_STAGES%"
+exit /b %SA_JOB_EXIT%
 
 REM ISO-8601 timestamped log line; %~1 = message (see AGENTS.md ASCII-only rule)
 :log

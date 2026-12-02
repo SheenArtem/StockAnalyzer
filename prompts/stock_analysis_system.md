@@ -250,7 +250,7 @@ Regime 狀態、大盤位置、恐懼貪婪指數
 K 線型態辨識結果（如有）
 
 [VALUE_SCORE]
-價值選股 5 維評分（估值/體質/營收/技術轉折/聰明錢，各 0-100 分）
+價值選股分數、各分項及其實際權重見 [VALUE_SCORE]。
 
 [VALUATION_PANEL]
 **deterministic 兩階段 DCF**（FinMind raw + TAIEX β + Damodaran ERP，2026-05-16 加）：Bull/Base/Bear 三組 fair value + MOS + WACC 拆解 + FCF history。**thesis 寫「DCF 內在價值 / 安全邊際」時請以此為基準，不要自行用 prompt 內其他欄位重算**。N/A 時代表美股 / 流通股數抓不到 / 近 3 年 FCF 全負，此時才可在 narrative 註記「無 deterministic DCF」並用 PE/PB 替代。

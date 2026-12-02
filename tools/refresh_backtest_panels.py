@@ -47,7 +47,8 @@ log = logging.getLogger("refresh_backtest_panels")
 
 
 # 台股代號判別統一在 tools/tw_universe（原本這裡與 build_tw_breadth 各有一份，已漂移）
-from tools.tw_universe import TW_TICKER_RE as _TW_TICKER_RE
+from tools.tw_universe import tw_price_csvs
+from tools.tw_panel import PANEL_FINGERPRINT, official_trading_value, price_fingerprint, usable_bars
 MIN_MARKET_ROWS = 500
 MIN_MARKET_COVERAGE_RATIO = 0.80
 
@@ -223,7 +224,7 @@ def aggregate_csv_to_parquet() -> pd.DataFrame:
     log.info("Scanning %s for *_price.csv...", CACHE_DIR)
     csv_files = list(CACHE_DIR.glob("*_price.csv"))
     # Filter to TW tickers only (US tickers like AAPL/IEX/ULTA share same dir)
-    tw_csv = [f for f in csv_files if _TW_TICKER_RE.match(f.stem.replace('_price', ''))]
+    tw_csv = tw_price_csvs(CACHE_DIR)
     log.info("Found %d TW *_price.csv (out of %d total CSV files)", len(tw_csv), len(csv_files))
 
     frames = []
@@ -264,6 +265,10 @@ def aggregate_csv_to_parquet() -> pd.DataFrame:
                     dropped_badclose += int(spike.sum())
                     df = df[~spike]
             cols = ['stock_id', 'date', 'Open', 'High', 'Low', 'Close', 'Volume']
+            amount = official_trading_value(df)
+            if amount is not None:
+                df['trading_value'] = amount
+                cols.append('trading_value')
             keep = [c for c in cols if c in df.columns]
             frames.append(df[keep])
         except Exception as e:
@@ -271,7 +276,9 @@ def aggregate_csv_to_parquet() -> pd.DataFrame:
     if dropped_badclose:
         log.warning("Dropped %d bad-Close rows (NaN/<=0) during aggregation", dropped_badclose)
 
-    out = pd.concat(frames, ignore_index=True)
+    out = usable_bars(pd.concat(frames, ignore_index=True))
+    if out.empty:
+        raise ValueError('No valid Taiwan OHLCV rows to publish')
     # 全歷史覆蓋率稽核（純 log，不刪列）—— 歷史抓取斷層在只看近 45 天的檢查下隱形。
     report_coverage_gaps(out)
     # 不再傳 len(tw_csv)：磁碟含永久保留的下市股 CSV，分母只會單向變大。
@@ -292,9 +299,11 @@ def refresh_indicators(ohlcv: pd.DataFrame, fwd: bool = True) -> None:
     from tools.value_historical_simulator import precompute_indicators, precompute_forward_returns
 
     t0 = time.time()
+    fingerprint = price_fingerprint(ohlcv)
     log.info("Precomputing indicators (RSI / RVOL / 52w-low / avg_tv) for %d stocks...",
              ohlcv['stock_id'].nunique())
     ind = precompute_indicators(ohlcv)
+    ind.attrs[PANEL_FINGERPRINT] = fingerprint
     _atomic_to_parquet(ind, IND_PATH)
     log.info("Saved %s: %d rows, took %.1fs", IND_PATH, len(ind), time.time() - t0)
 
@@ -302,6 +311,7 @@ def refresh_indicators(ohlcv: pd.DataFrame, fwd: bool = True) -> None:
         t1 = time.time()
         log.info("Precomputing forward returns (fwd_5d / fwd_20d / fwd_60d / fwd_120d / max-min)...")
         f = precompute_forward_returns(ohlcv)
+        f.attrs[PANEL_FINGERPRINT] = fingerprint
         _atomic_to_parquet(f, FWD_PATH)
         log.info("Saved %s: %d rows, took %.1fs", FWD_PATH, len(f), time.time() - t1)
     else:
@@ -321,7 +331,7 @@ def main():
 
     if args.no_aggregate:
         log.info("Loading existing %s (skip aggregation)...", OHLCV_PATH)
-        ohlcv = pd.read_parquet(OHLCV_PATH)
+        ohlcv = usable_bars(pd.read_parquet(OHLCV_PATH))
         ohlcv['date'] = pd.to_datetime(ohlcv['date'])
     else:
         ohlcv = aggregate_csv_to_parquet()

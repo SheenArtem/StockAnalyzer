@@ -40,7 +40,7 @@ warnings.filterwarnings("ignore")
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
-from tools.tw_universe import is_tw_ticker  # noqa: E402  (需要先設好 sys.path)
+from tools.tw_universe import is_tw_ticker, legacy_otc_aliases  # noqa: E402
 
 CACHE = REPO / "data_cache"
 # cache_manager 的 price CSV 欄位順序（Volume 在 Adj Close 之前）
@@ -85,11 +85,12 @@ def _tw_cache_stems(files):
     `docs/agent/data-sources.md` 的同名段落。
     """
     stems = {f.name[:-len("_price.csv")] for f in files}
+    aliases = legacy_otc_aliases(stems)
     keep, skipped = [], []
     for stem in sorted(stems):
         if not is_tw_ticker(stem):
             continue                      # 美股 CSV 由別的流程負責
-        if (stem.endswith('O') and stem[:-1].isdigit() and stem[:-1] in stems):
+        if stem in aliases:
             skipped.append(stem)          # `.TWO` 被吃掉點號的重複 key
             continue
         keep.append(stem)
@@ -215,6 +216,7 @@ def _merge_official_overlay(data, official_date, official):
             'Low': [float(row.low)],
             'Close': [float(row.close)],
             'Volume': [float(row.volume)],
+            'trading_value': [getattr(row, 'trading_value', np.nan)],
             # Filled from the cached adjustment ratio before CSV merge.
             'Adj Close': [np.nan],
         }, index=pd.DatetimeIndex([official_date]))
@@ -306,7 +308,9 @@ def _merge_cached_price_frame(cached, new, unhealthy_incoming_dates):
     partial in that batch even when the existing cross-section on disk is
     complete, so only incoming rows may be discarded here.
     """
-    new = new.reindex(columns=COLS)
+    from tools.tw_panel import retain_trading_value
+    new = retain_trading_value(cached, new)
+    new = new.reindex(columns=COLS + (['trading_value'] if 'trading_value' in new else []))
     new = new[~new.index.normalize().isin(unhealthy_incoming_dates)]
     if new.empty:
         return None

@@ -34,6 +34,7 @@ sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / 'tools'))
 
 from news_theme_extract import (  # noqa: E402
+    news_detection_dates, write_news_detections,
     dedupe_by_event_id, normalize_theme_key, pick_canonical_theme,
 )
 
@@ -49,28 +50,27 @@ logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s')
 
 
-def _load_archive_last_30d() -> pd.DataFrame:
-    """Read last 2 monthly partitions (~30d), filter individual + theme non-empty."""
-    today = pd.Timestamp.now().normalize()
-    cutoff = today - pd.Timedelta(days=30)
+def _load_archive_last_30d(as_of: pd.Timestamp) -> pd.DataFrame:
+    """Read all monthly partitions in the requested window, filter individual + theme non-empty."""
+    cutoff = as_of - pd.Timedelta(days=30)
     parts = []
-    for offset in range(2):
-        target = today - pd.DateOffset(months=offset)
-        partition = target.strftime('%Y-%m')
-        path = ARCHIVE_DIR / partition / 'articles.parquet'
+    for month in pd.period_range(cutoff, as_of, freq='M'):
+        path = ARCHIVE_DIR / str(month) / 'articles.parquet'
         if path.exists():
             parts.append(pd.read_parquet(path))
     if not parts:
         return pd.DataFrame()
     df = pd.concat(parts, ignore_index=True)
     df['date'] = pd.to_datetime(df['date'], errors='coerce')
-    df = df[df['date'] >= cutoff].copy()
+    df = df[df['date'].between(cutoff, as_of)].copy()
+    day_observed = df['date'].eq(as_of).any()
 
     if 'article_type' in df.columns:
         df = df[df['article_type'] == 'individual']
     df = df[df['theme'].astype(str).str.strip() != ''].copy()
 
     df = dedupe_by_event_id(df)
+    df.attrs['day_observed'] = bool(day_observed)
     return df
 
 
@@ -168,62 +168,43 @@ def detect_momentum(df: pd.DataFrame, today: pd.Timestamp) -> pd.DataFrame:
     return out_df
 
 
-def append_to_parquet(new_df: pd.DataFrame) -> int:
-    if new_df.empty:
-        if not OUT_PATH.exists():
-            OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-            new_df.to_parquet(OUT_PATH, index=False)
-        return 0
-    if OUT_PATH.exists():
-        old = pd.read_parquet(OUT_PATH)
-        merged = pd.concat([old, new_df], ignore_index=True)
-        merged = merged.sort_values('detected_at', ascending=False)
-        merged = merged.drop_duplicates(
-            subset=['detection_date', 'theme', 'direction'], keep='first')
-        merged = merged.sort_values(
-            ['detection_date', 'direction', 'ratio_7d'],
-            ascending=[False, True, False]
-        ).reset_index(drop=True)
-        OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-        merged.to_parquet(OUT_PATH, index=False)
-        return len(new_df)
-    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    new_df.to_parquet(OUT_PATH, index=False)
-    return len(new_df)
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--dry-run', action='store_true')
     ap.add_argument('--date', type=str, default=None,
-                    help='Override today (YYYY-MM-DD)')
+                    help='Completed news date (YYYY-MM-DD), default = yesterday')
+    ap.add_argument("--since", help="First archive date to recalculate (inclusive, YYYY-MM-DD)")
     args = ap.parse_args()
 
-    today = pd.Timestamp(args.date).normalize() if args.date else pd.Timestamp.now().normalize()
-    logger.info("Detecting theme momentum for date=%s", today.date())
+    try:
+        dates = news_detection_dates(args.date, args.since)
+    except ValueError as exc:
+        ap.error(str(exc))
+    for today in dates:
+        logger.info("Detecting theme momentum for date=%s", today.date())
 
-    df = _load_archive_last_30d()
-    logger.info("Loaded %d archive rows last 30d (after dedupe)", len(df))
-    if df.empty:
-        return 0
+        df = _load_archive_last_30d(today)
+        logger.info("Loaded %d archive rows last 30d (after dedupe)", len(df))
+        if not df.attrs.get('day_observed'):
+            continue
 
-    out = detect_momentum(df, today)
-    heat_n = (out['direction'] == 'heating').sum() if not out.empty else 0
-    cool_n = (out['direction'] == 'cooling').sum() if not out.empty else 0
-    logger.info("Detected %d heating + %d cooling themes", heat_n, cool_n)
+        out = detect_momentum(df, today)
+        heat_n = (out['direction'] == 'heating').sum() if not out.empty else 0
+        cool_n = (out['direction'] == 'cooling').sum() if not out.empty else 0
+        logger.info("Detected %d heating + %d cooling themes", heat_n, cool_n)
 
-    if not out.empty:
-        for _, r in out.head(10).iterrows():
-            logger.info("  [%s] %s: today=%d 7d_avg=%.2f ratio=%.1fx tickers=%s",
-                        r['direction'], r['theme'][:25], r['count_today'],
-                        r['count_7d_avg'], r['ratio_7d'], r['top_tickers'])
+        if not out.empty:
+            for _, r in out.head(10).iterrows():
+                logger.info("  [%s] %s: today=%d 7d_avg=%.2f ratio=%.1fx tickers=%s",
+                            r['direction'], r['theme'][:25], r['count_today'],
+                            r['count_7d_avg'], r['ratio_7d'], r['top_tickers'])
 
-    if args.dry_run:
-        logger.info("[dry-run] not writing parquet")
-        return 0
+        if args.dry_run:
+            logger.info("[dry-run] not writing parquet")
+            continue
 
-    n = append_to_parquet(out)
-    logger.info("Appended %d new rows -> %s", n, OUT_PATH)
+        write_news_detections(OUT_PATH, today, out)
+        logger.info("Saved %d rows for %s -> %s", len(out), today.date(), OUT_PATH)
     return 0
 
 

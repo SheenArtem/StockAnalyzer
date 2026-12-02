@@ -235,7 +235,7 @@ def generate_one_report(
                 ticker, content_or_err,
                 trigger_score=report.get('trigger_score'),
                 trend_score=report.get('trend_score'),
-                json_data=json_data,
+                json_data=json_data, units_checked=True,
             )
             result['ok'] = True
             result['rid'] = rid
@@ -268,7 +268,7 @@ def generate_one_report(
 
             progress_cb("💾 儲存到報告庫...")
             rid = save_report(
-                ticker, content,
+                ticker, content, units_checked=True,
                 trigger_score=report.get('trigger_score'),
                 trend_score=report.get('trend_score'),
             )

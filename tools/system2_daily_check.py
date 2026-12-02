@@ -14,7 +14,7 @@ Behavior:
        compute today's features (ma_dist_60 + rv_20d)
        predict P(A_small) / P(B_medium) / P(C_crash)
        print alert to stdout
-       write state file with hold-until date
+       persist the trigger session for the 60-session hold
   3. Otherwise: silent (log only)
 
 Usage:
@@ -111,29 +111,27 @@ def train_full_model() -> tuple[LogisticRegression, StandardScaler, list[str]]:
     return model, scaler, list(model.classes_)
 
 
-def is_within_active_hold(today: pd.Timestamp) -> tuple[bool, str | None]:
+def remaining_hold_sessions(today: pd.Timestamp, sessions: pd.DatetimeIndex) -> int:
     if not STATE_PATH.exists():
-        return False, None
-    try:
-        state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-    except Exception:
-        return False, None
-    expires = state.get("expires_after")
-    if not expires:
-        return False, None
-    if pd.Timestamp(expires) >= today:
-        return True, expires
-    return False, expires
+        return 0
+    state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+    trigger = pd.Timestamp(state["trigger_date"])
+    if today < trigger:
+        return 0
+    # Also repairs old state whose expires_after was truncated to its own trigger day.
+    elapsed = ((sessions > trigger) & (sessions <= today)).sum()
+    return max(0, HOLD_DAYS - int(elapsed))
 
 
-def write_state(trigger_date: pd.Timestamp, expires: pd.Timestamp, payload: dict) -> None:
+def write_state(trigger_date: pd.Timestamp, payload: dict) -> None:
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    state = {
-        "trigger_date": trigger_date.strftime("%Y-%m-%d"),
-        "expires_after": expires.strftime("%Y-%m-%d"),
-        **payload,
-    }
-    STATE_PATH.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+    state = {"trigger_date": trigger_date.strftime("%Y-%m-%d"), **payload}
+    tmp = STATE_PATH.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(STATE_PATH)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def format_alert(feat: dict, proba: dict) -> str:
@@ -195,9 +193,9 @@ def main() -> int:
         return 0
 
     if not args.force:
-        active, expires = is_within_active_hold(today)
-        if active:
-            print(f"[system2] within active hold (expires {expires}); silent (extension rule)")
+        remaining = remaining_hold_sessions(today, taiex.index)
+        if remaining:
+            print(f"[system2] within active hold ({remaining} sessions remaining)")
             return 0
 
     # Train + predict
@@ -213,9 +211,7 @@ def main() -> int:
     print(format_alert(feat, proba))
 
     if not args.dry_run:
-        expires_idx = min(taiex.index.get_loc(today) + HOLD_DAYS, len(taiex) - 1)
-        expires_date = taiex.index[expires_idx]
-        write_state(today, expires_date, {
+        write_state(today, {
             "p_A_small": proba["A_small"],
             "p_B_medium": proba["B_medium"],
             "p_C_crash": proba["C_crash"],

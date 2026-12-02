@@ -2,7 +2,7 @@
 archive_m1b_ratio.py -- Banner 成交量/M1B 比 日頻 archiver
 
 呼叫 compute_m1b_ratio() 一次，flat 寫進 data/sentiment/m1b_ratio_history.parquet
-(dedupe by date)
+(以行情日與數值修訂去重，保留首次擷取時間)
 
 Why archiver not live compute:
 - M1B 央行月底發布，FMTQIK 收盤後固定，盤中重算意義為 0
@@ -24,6 +24,8 @@ import pandas as pd
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
+from tools.sentiment_history import save_observations
+
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s')
 logger = logging.getLogger(__name__)
 
@@ -38,14 +40,16 @@ def main():
         logger.error("ABORT: compute_m1b_ratio returned no ratio: %s", result)
         return 1
 
-    end_date = result.get('end_date') or ddate.today()
+    end_date = result.get('end_date')
+    if end_date is None:
+        logger.error('No source date for M1B trading value')
+        return 1
     if isinstance(end_date, ddate):
         data_date_str = end_date.isoformat()
     else:
         data_date_str = str(end_date)
 
     row = {
-        'date': pd.Timestamp(ddate.today()),
         'data_date': data_date_str,
         'ratio_pct': float(result['ratio_pct']),
         'm1b_period': str(result.get('m1b_period', '')),
@@ -55,19 +59,7 @@ def main():
         'label': str(result.get('label', '')),
         'color': str(result.get('color', '')),
     }
-    new_df = pd.DataFrame([row])
-
-    if OUT.exists():
-        old = pd.read_parquet(OUT)
-        old['date'] = pd.to_datetime(old['date'])
-        merged = pd.concat([old, new_df], ignore_index=True)
-        merged = merged.drop_duplicates('date', keep='last').sort_values('date').reset_index(drop=True)
-    else:
-        merged = new_df
-
-    OUT.parent.mkdir(parents=True, exist_ok=True)
-    merged.to_parquet(OUT, index=False)
-    logger.info("Saved -> %s (%d rows total)", OUT, len(merged))
+    save_observations(OUT, [row], revision_field="ratio_pct")
     logger.info("Today: ratio=%.2f%% label=%s m1b_period=%s",
                 row['ratio_pct'], row['label'], row['m1b_period'])
     return 0

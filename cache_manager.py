@@ -833,7 +833,9 @@ class CacheManager:
         """
         data_type: 'price' or 'chip'
         """
-        safe_ticker = ticker.replace('.TW', '').replace('.TWO', '')
+        from ticker_market import tw_core
+        symbol, separator, subtype = ticker.partition('_')
+        safe_ticker = tw_core(symbol) + separator + subtype
         # Defense-in-depth: strip any path separators
         safe_ticker = os.path.basename(safe_ticker)
         safe_ticker = re.sub(r'[^A-Za-z0-9_\-]', '', safe_ticker)

@@ -33,9 +33,11 @@ LOG_PATH = ROOT / 'scanner.log'
 # to survive leading date/time prefixes that cmd.exe garbles under CP950.
 REQUIRED_STAGES = [
     ('Scanner started',        r'\] Scanner started'),
-    ('YT sync done',           r'\] YT sync done'),
+    ('YT sync done',           r'\] YT sync done \(EC1=0 EC2=0 EC3=0\)'),
+    ('News extraction done', r'\] News theme extract done \(exit=0\)'),
     # MOPS probe stage removed 2026-05-05 (USE_MOPS default flipped to false).
     # Re-add ('MOPS probe done', r'\] MOPS probe done') when reactivating.
+    ('Monthly revenue catch-up', r'\] Monthly revenue catch-up done \(exit=0\)'),
     ('RF-1 consistency done',  r'\] RF-1 consistency check done'),
     ('Market regime done',     r'\] Market regime logger done'),
     # Step-A engine + Paper trade engine markers disabled 2026-05-23 (goto skip_mode_d).
@@ -66,7 +68,7 @@ REQUIRED_STAGES = [
     # 原始 bug（475 檔 / 5,951 列盤中快照被當收盤釘死）之所以躺了三個月沒人發現，
     # 就是因為沒有任何一道檢查會出聲。
     ('US cache bar scan done', r'\] US cache bar scan done'),
-    ('Chip history resume done', r'\] Chip history resume done'),
+    ('Chip history resume done', r'\] Chip history resume done \(inst=0 margin=0 short_sale=0\)'),
     ('News flow anomaly done', r'\] News flow anomaly done'),
     ('Theme momentum done', r'\] Theme momentum done'),
     ('ATM PUT premium archive done', r'\] ATM PUT premium archive done'),

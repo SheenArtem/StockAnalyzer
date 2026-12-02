@@ -219,6 +219,9 @@ def _flush_to_parquet(results_list):
     if not results_list:
         return
     new_df = pd.concat(results_list, ignore_index=True)
+    from tools.tw_panel import retain_trading_value, usable_bars
+    from tools.tw_universe import legacy_otc_aliases
+    from tools.refresh_backtest_panels import _atomic_to_parquet
     if OUTPUT_PATH.exists():
         existing = pd.read_parquet(OUTPUT_PATH)
         # 防線 1: stock_id 必須存在於兩邊
@@ -227,14 +230,14 @@ def _flush_to_parquet(results_list):
                 f"Schema mismatch: stock_id missing. existing cols={list(existing.columns)}, "
                 f"new cols={list(new_df.columns)}"
             )
+        tickers = pd.concat([existing['stock_id'].drop_duplicates(), new_df['stock_id'].drop_duplicates()])
+        aliases = legacy_otc_aliases(tickers.astype(str))
+        # Filter both sides before upsert so a rejected new row cannot erase a valid old bar.
+        existing = usable_bars(existing, aliases)
+        new_df = usable_bars(new_df, aliases)
+        new_df = retain_trading_value(existing, new_df, ['stock_id', 'date'])
         # 防線 2: 對齊 schema，缺欄位補 NA (避免 concat NaN-explosion)
-        all_cols = list(set(existing.columns) | set(new_df.columns))
-        for c in all_cols:
-            if c not in existing.columns:
-                existing[c] = pd.NA
-            if c not in new_df.columns:
-                new_df[c] = pd.NA
-        combined = pd.concat([existing[all_cols], new_df[all_cols]], ignore_index=True)
+        combined = pd.concat([existing, new_df], ignore_index=True, sort=False)
         before = len(combined)
         combined = combined.drop_duplicates(subset=['stock_id', 'date'], keep='last')
         after = len(combined)
@@ -244,9 +247,11 @@ def _flush_to_parquet(results_list):
                 f"Dedup 砍掉超過 50% rows ({before} -> {after}) — 可能 schema bug，已停止寫入"
             )
     else:
-        combined = new_df
+        combined = usable_bars(new_df)
+    if combined.empty:
+        raise ValueError('No valid Taiwan OHLCV rows to publish')
     combined = combined.sort_values(['stock_id', 'date']).reset_index(drop=True)
-    combined.to_parquet(OUTPUT_PATH, engine='pyarrow', compression='snappy')
+    _atomic_to_parquet(combined, OUTPUT_PATH)
     size_mb = OUTPUT_PATH.stat().st_size / 1e6
     logger.info(f"Flushed {len(new_df):,} new rows → parquet total {len(combined):,} rows ({size_mb:.1f} MB)")
 

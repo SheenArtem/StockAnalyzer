@@ -125,6 +125,8 @@ tailscale serve --bg --https 443 http://localhost:8501
 - `--https 443`：透過 HTTPS 443 port 對外服務
 - Tailscale 自動簽發 Let's Encrypt 憑證
 
+StockAnalyzer 只監聽 `127.0.0.1`。本機使用者可直接開啟首頁。透過 Tailscale Serve 進入時，請先在啟動服務的 Windows 使用者環境變數 `STOCKANALYZER_TAILSCALE_USERS` 設定允許的 Tailscale 登入名稱，多個帳號以逗號分隔，再重新啟動服務。空白名單會拒絕遠端工作區。Serve 會驗證來訪帳號並傳送登入名稱。[Tailscale 身分標頭說明](https://tailscale.com/docs/features/tailscale-serve#identity-headers)
+
 ### 3.3 確認狀態
 
 ```bash

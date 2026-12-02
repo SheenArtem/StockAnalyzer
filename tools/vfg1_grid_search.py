@@ -39,7 +39,9 @@ from itertools import product
 import numpy as np
 import pandas as pd
 
-ROOT = Path(r"c:\GIT\StockAnalyzer")
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from tools.quarterly_availability import read_market_journal
 JOURNAL = ROOT / "data_cache" / "backtest" / "trade_journal_qm_tw.parquet"
 OUT_FULL = ROOT / "reports" / "vfg1_grid_search_full.csv"
 OUT_WF = ROOT / "reports" / "vfg1_walkforward.csv"
@@ -720,7 +722,7 @@ def write_report(grid_df, best, base, regime_df, wf_df, decision,
 def main():
     global df_journal
     print("[1/5] loading trade_journal...")
-    df_journal = pd.read_parquet(JOURNAL)
+    df_journal = read_market_journal(JOURNAL)
     # drop rows with NaN weekly_ma20 (rare)
     before = len(df_journal)
     df_journal = df_journal.dropna(subset=["weekly_ma20", "atr_pct", "fwd_20d",

@@ -31,6 +31,9 @@ cd /d C:\GIT\StockAnalyzer
 
 REM Force UTF-8 for Python I/O (prevents cp950 UnicodeDecodeError on emoji output)
 set PYTHONIOENCODING=utf-8
+set "SA_JOB_LOG=scanner.log"
+set "SA_JOB_EXIT=0"
+set "SA_FAILED_STAGES="
 
 REM Task Scheduler may not inherit the per-user CLI install directory.
 if exist "%USERPROFILE%\.local\bin\claude.exe" set "PATH=%USERPROFILE%\.local\bin;%PATH%"
@@ -54,22 +57,22 @@ call :log "Scanner started"
 REM ------------------------------------------------------------
 REM E1 YT sync: fetch transcripts + LLM extract + build panel.
 REM Runs FIRST so downstream scanner stages (QM push) can consume fresh
-REM sector_tags_dynamic.parquet. Best-effort: failures do not affect PY_EXIT.
+REM sector_tags_dynamic.parquet. Continue on failure; degraded stages propagate to the final status.
 REM Late-upload shows (after 00:00 cutoff) will be captured on next day's run.
 REM Added 2026-04-25, replaces standalone run_yt_sync.bat scheduled task.
 REM ------------------------------------------------------------
 call :log "YT sync Stage 1 fetch starting"
-python tools\fetch_yt_transcripts.py --end 3 >> scanner.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\fetch_yt_transcripts.py --end 3
 set YT_EC1=%ERRORLEVEL%
 call :log "YT sync Stage 1 done (exit=%YT_EC1%)"
 
 call :log "YT sync Stage 2 extract starting"
-python tools\extract_yt_sector_tags.py --all >> scanner.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\extract_yt_sector_tags.py --all
 set YT_EC2=%ERRORLEVEL%
 call :log "YT sync Stage 2 done (exit=%YT_EC2%)"
 
 call :log "YT sync Stage 3 panel starting"
-python tools\build_yt_sector_panel.py >> scanner.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\build_yt_sector_panel.py
 set YT_EC3=%ERRORLEVEL%
 call :log "YT sync done (EC1=%YT_EC1% EC2=%YT_EC2% EC3=%YT_EC3%)"
 
@@ -118,10 +121,10 @@ REM   - data_cache/news_archive/YYYY-MM/articles.parquet (new SoT, permanent)
 REM   - data/news_themes.parquet (legacy, 30d TTL, kept permanently as backup +
 REM     reader fallback for graceful degradation; Robustness > cleanliness)
 REM POC accuracy ~95% strict (Day 1-3 audit, commit de836ba).
-REM Best-effort: failures do not affect scanner exit.
+REM Continue on failure; the final job status includes the failed stage.
 REM ------------------------------------------------------------
 call :log "News theme extract starting"
-python tools\news_theme_extract.py >> scanner.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\news_theme_extract.py
 set NEWS_EC=%ERRORLEVEL%
 call :log "News theme extract done (exit=%NEWS_EC%)"
 
@@ -129,20 +132,20 @@ REM ------------------------------------------------------------
 REM News flow anomaly detection (Phase 1 #4).
 REM Added 2026-05-02: today >= 3 articles AND >= 3x 7d_avg per ticker.
 REM Council BLOCKER #7: informational only, NOT in scanner ranking.
-REM Best-effort: failures do not affect scanner exit.
+REM Continue on failure; the final job status includes the failed stage.
 REM ------------------------------------------------------------
 call :log "News flow anomaly starting"
-python tools\news_flow_anomaly.py >> scanner.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\news_flow_anomaly.py
 call :log "News flow anomaly done"
 
 REM ------------------------------------------------------------
 REM Theme momentum (Phase 1 #5).
 REM Added 2026-05-02: theme heating (today>=3 AND ratio>=2x) / cooling
 REM (30d_avg>=3 AND today=0). Council BLOCKER #7: informational only.
-REM Best-effort: failures do not affect scanner exit.
+REM Continue on failure; the final job status includes the failed stage.
 REM ------------------------------------------------------------
 call :log "Theme momentum starting"
-python tools\theme_momentum.py >> scanner.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\theme_momentum.py
 call :log "Theme momentum done"
 
 REM ------------------------------------------------------------
@@ -151,10 +154,10 @@ REM Added 2026-05-05: TXO near-month ATM PUT premium + 5%% OTM put skew.
 REM Writes 1 row/day to data/sentiment/atm_put_premium.parquet to accumulate
 REM baseline (need >= 30 trading days for z-score / threshold logic later).
 REM Replaces ad-hoc get_opt.py.
-REM Best-effort: failures do not affect scanner exit.
+REM Continue on failure; the final job status includes the failed stage.
 REM ------------------------------------------------------------
 call :log "ATM PUT premium archive starting"
-python tools\fetch_atm_put_premium.py >> scanner.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\fetch_atm_put_premium.py
 call :log "ATM PUT premium archive done"
 
 REM ------------------------------------------------------------
@@ -163,10 +166,10 @@ REM Added 2026-05-05: MTX (mini, retail-heavy) vs TXF (major, institutional)
 REM near-month OI ratio. Writes 1 row/day to
 REM data/sentiment/minifutures_ratio.parquet for baseline accumulation
 REM (need >= 30 trading days for z-score / threshold logic).
-REM Best-effort: failures do not affect scanner exit.
+REM Continue on failure; the final job status includes the failed stage.
 REM ------------------------------------------------------------
 call :log "Minifutures ratio archive starting"
-python tools\fetch_minifutures_ratio.py >> scanner.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\fetch_minifutures_ratio.py
 call :log "Minifutures ratio archive done"
 
 REM ------------------------------------------------------------
@@ -176,10 +179,10 @@ REM Source switched 2026-05-09: FinMind TaiwanOptionInstitutionalInvestors
 REM (TAIFEX callsAndPutsDate GET ignored date param + only kept ~2yr).
 REM Writes 1 row/day to data/sentiment/options_institutional.parquet
 REM for inst_pc_oi_skew baseline (>= 30 trading days for z-score).
-REM Best-effort: failures do not affect scanner exit.
+REM Continue on failure; the final job status includes the failed stage.
 REM ------------------------------------------------------------
 call :log "Options institutional archive starting"
-python tools\fetch_options_institutional.py >> scanner.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\fetch_options_institutional.py
 call :log "Options institutional archive done"
 
 REM MOPS probe stage removed 2026-05-05 (USE_MOPS default flipped to false).
@@ -190,8 +193,13 @@ REM RF-1 cache consistency check: detect fundamental_cache vs backtest drift.
 REM On drift, --fix runs aggregate repair (non-blocking for scan).
 REM Added 2026-04-21: guard against VF-VC type events.
 REM ------------------------------------------------------------
+call :log "Monthly revenue catch-up starting"
+call "%~dp0tools\run_logged_stage.bat" tools\ensure_monthly_revenue.py
+set REVENUE_EC=%ERRORLEVEL%
+call :log "Monthly revenue catch-up done (exit=%REVENUE_EC%)"
+
 call :log "RF-1 consistency check starting"
-python tools\rf1_cache_consistency_check.py --fix >> scanner.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\rf1_cache_consistency_check.py --fix
 call :log "RF-1 consistency check done"
 
 REM ------------------------------------------------------------
@@ -199,7 +207,7 @@ REM VF-G4 shadow run: log daily market regime for post-hoc volatile-only analysi
 REM Added 2026-04-21: no scanner logic change; feeds shadow_regime_analysis.py.
 REM ------------------------------------------------------------
 call :log "Market regime logger starting"
-python tools\market_regime_logger.py >> scanner.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\market_regime_logger.py
 call :log "Market regime logger done"
 
 REM Run QM + Value (TW only) -- VF-VC P3-b live 2026-04-20.
@@ -262,7 +270,7 @@ REM   1. strong_stocks_daily.py    -- enrich + bucket (Top 15 twse / Top 15 tpex
 REM   2. strong_stocks_ai_analysis.py -- Claude Opus + 5d local news + WebSearch (2026-05-14)
 REM   3. strong_stocks_render.py   -- Jinja2 HTML + Playwright PDF
 REM Output: data\strong_stocks_reports\YYYY-MM-DD.{html,pdf}
-REM Best-effort: failures do not affect scanner exit.
+REM Continue on failure; the final job status includes the failed stage.
 REM ------------------------------------------------------------
 REM DISABLED 2026-05-23 per user request: Stage 2 + 3 already disabled 2026-05-21
 REM (Opus 6/15 billing cut), Stage 1 (data enrich only) is orphaned with no
@@ -332,7 +340,7 @@ REM Market breadth panel rebuild (RESTORED 2026-05-30). Reads the fresh
 REM data_cache/*_price.csv above; feeds macro_dashboard "Market Breadth"
 REM section (ADL / McClellan / new-high-low). build_tw_breadth.py was never
 REM wired into any scheduler before, so it sat frozen at 2026-05-08. ~10s
-REM local aggregate. Best-effort: failure does not affect scanner exit.
+REM local aggregate. The post-check requires a successful completion marker.
 call :log "TW breadth panel starting"
 python tools\build_tw_breadth.py >> scanner.log 2>&1
 set BREADTH_EXIT=%ERRORLEVEL%
@@ -405,6 +413,8 @@ call :log "Panel outlier scan starting"
 python tools\scan_panel_price_outliers.py --fail-on A,B >> scanner.log 2>&1
 set OUTLIER_EXIT=%ERRORLEVEL%
 if not "%OUTLIER_EXIT%"=="0" call :log "[WARN] Panel outlier scan FOUND ISSUES - see scanner.log"
+if %OUTLIER_EXIT% GEQ 2 set "SA_JOB_EXIT=1"
+if %OUTLIER_EXIT% GEQ 2 set "SA_FAILED_STAGES=%SA_FAILED_STAGES% panel-outlier-scan"
 call :log "Panel outlier scan done (exit=%OUTLIER_EXIT%)"
 
 :skip_market_panels
@@ -433,6 +443,8 @@ call :log "US cache bar scan starting"
 python tools\scan_unsettled_cache_bars.py --fail-on unsettled,split >> scanner.log 2>&1
 set UNSETTLED_EXIT=%ERRORLEVEL%
 if not "%UNSETTLED_EXIT%"=="0" call :log "[WARN] US cache bar scan FOUND ISSUES - see scanner.log"
+if %UNSETTLED_EXIT% GEQ 2 set "SA_JOB_EXIT=1"
+if %UNSETTLED_EXIT% GEQ 2 set "SA_FAILED_STAGES=%SA_FAILED_STAGES% US-cache-comparison"
 call :log "US cache bar scan done (exit=%UNSETTLED_EXIT%)"
 
 REM ------------------------------------------------------------
@@ -450,14 +462,14 @@ REM   FinMind-sourced rows) -- so a full resume run is ~13s, not ~18min.
 REM   Weekly cadence had left both up to 3 trading days behind while
 REM   TWSE/TPEX publish daily. Scanner runs 00:00, past the ~21:00 release,
 REM   so each run picks up the previous trading day.
-REM Best-effort: failures do not affect scanner exit, but each is logged.
+REM Run all three categories and preserve any failure in the final status.
 REM ------------------------------------------------------------
 call :log "Chip history resume starting"
-python tools\chip_history_dl.py --dataset institutional --resume >> scanner.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\chip_history_dl.py --dataset institutional --resume
 set CHIP_INST_EXIT=%ERRORLEVEL%
-python tools\chip_history_dl.py --dataset margin --resume >> scanner.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\chip_history_dl.py --dataset margin --resume
 set CHIP_MARGIN_EXIT=%ERRORLEVEL%
-python tools\chip_history_dl.py --dataset short_sale --resume >> scanner.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\chip_history_dl.py --dataset short_sale --resume
 set CHIP_SBL_EXIT=%ERRORLEVEL%
 call :log "Chip history resume done (inst=%CHIP_INST_EXIT% margin=%CHIP_MARGIN_EXIT% short_sale=%CHIP_SBL_EXIT%)"
 if not "%CHIP_INST_EXIT%"=="0" call :log "[WARN] chip institutional resume FAILED exit=%CHIP_INST_EXIT%"
@@ -468,10 +480,10 @@ REM ------------------------------------------------------------
 REM Earnings calendar fetch (News Initiative Phase 1 #2).
 REM Added 2026-05-02: LLM parse moneylink HTML -> Sonnet extract -> parquet.
 REM Forward calendar (~6 weeks ahead) for B4 [EARNINGS_CALENDAR] AI report.
-REM Best-effort: failures do not affect scanner exit.
+REM Continue on failure; the final job status includes the failed stage.
 REM ------------------------------------------------------------
 call :log "Earnings calendar fetch starting"
-python tools\earnings_calendar_fetch.py >> scanner.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\earnings_calendar_fetch.py
 call :log "Earnings calendar fetch done"
 
 REM ------------------------------------------------------------
@@ -503,6 +515,8 @@ if not "%AI_RUN_EXIT%"=="0" (
 
 :skip_ai_reports
 REM Log end time (include python exit code so Task Scheduler shows non-zero on failure)
+if not "%SA_JOB_EXIT%"=="0" call :log "[DEGRADED] Failed stages:%SA_FAILED_STAGES%"
+if not "%SA_JOB_EXIT%"=="0" if "%PY_EXIT%"=="0" set PY_EXIT=%SA_JOB_EXIT%
 call :log "Scanner finished (exit=%PY_EXIT%)"
 
 REM ------------------------------------------------------------

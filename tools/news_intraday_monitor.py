@@ -36,8 +36,8 @@ import pandas as pd  # noqa: E402
 
 from news_theme_extract import (  # noqa: E402
     fetch_udn_rss, fetch_cnyes_api,
-    build_extraction_prompt, call_claude_sonnet, parse_json_response,
-    aggregate_to_parquet, rebuild_all_derived,
+    build_extraction_prompt, call_claude_sonnet, parse_json_response, merge_extracted_batch,
+    aggregate_to_parquet, rebuild_all_derived, material_event_subjects,
     UDN_RSS_CATS, CNYES_API_CATS, CNYES_API_LIMIT,
 )
 
@@ -146,31 +146,7 @@ def llm_extract_batches(articles: list[dict]) -> list[dict]:
         if extracted is None:
             logger.error("  Batch %d JSON parse failed", batch_idx + 1)
             continue
-        # Map id (1..N) back to article
-        for local_i, a in enumerate(batch, 1):
-            match = next((e for e in extracted
-                          if e.get('id') in (local_i, str(local_i),
-                                             f'Article {local_i}')), None)
-            if not match:
-                continue
-            merged.append({
-                **a,
-                'article_type': match.get('article_type', 'individual'),
-                'themes': match.get('themes', []),
-                'tickers': match.get('tickers', []),
-                'sector_tag': match.get('sector_tag', ''),
-                'macro_topic': match.get('macro_topic', ''),
-                'sentiment': match.get('sentiment', 0.0),
-                'tone': match.get('tone', 'neutral'),
-                'confidence': match.get('confidence', 0),
-                'forward_eps_change': match.get('forward_eps_change', '') or '',
-                'forward_revenue_guidance': match.get('forward_revenue_guidance', '') or '',
-                'forward_gross_margin': match.get('forward_gross_margin', '') or '',
-                'key_capacity_event': match.get('key_capacity_event', '') or '',
-                'q_period': match.get('q_period', '') or '',
-                'target_prices': match.get('target_prices', []) or [],
-                'material_event_type': match.get('material_event_type', '') or '',
-            })
+        merged.extend(merge_extracted_batch(batch, extracted))
     return merged
 
 
@@ -195,8 +171,7 @@ def evaluate_trigger(merged: list[dict]) -> tuple[bool, list[str]]:
                    if str(a.get('material_event_type', '')) in valid_events]
     for a in me_articles:
         et = a['material_event_type']
-        tickers = a.get('tickers') or ['']
-        ticker_str = ','.join(t for t in tickers if t) or '?'
+        ticker_str = ','.join(material_event_subjects(a)) or '當事股票未辨明'
         title = (a.get('title') or '')[:50]
         alerts.append(f"⚠️ [{event_zh.get(et, et)}] {ticker_str}: {title}")
 

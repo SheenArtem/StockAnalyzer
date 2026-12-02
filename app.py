@@ -28,6 +28,10 @@ st.set_page_config(
     initial_sidebar_state="auto"
 )
 
+from web_access import require_workspace_access
+
+require_workspace_access()
+
 from workspace_ui import AI_DRAFT_FIELDS, MACRO_DRAFT_FIELDS, apply_workspace_style, retain_fields
 
 apply_workspace_style()

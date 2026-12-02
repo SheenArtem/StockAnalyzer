@@ -51,38 +51,41 @@ REM ============================================================
 cd /d C:\GIT\StockAnalyzer
 
 set PYTHONIOENCODING=utf-8
+set "SA_JOB_LOG=macro_panels.log"
+set "SA_JOB_EXIT=0"
+set "SA_FAILED_STAGES="
 
 call :log "Macro panels evening starting"
 
 call :log "[stage]Institutional total (TW 3 majors, FinMind --days 30)"
-python tools\fetch_institutional_total.py --days 30 >> macro_panels.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\fetch_institutional_total.py --days 30
 
 call :log "[stage]Futures institutional (TAIFEX TXF 3 majors, feeds systemic_chip Group A)"
-python tools\fetch_futures_institutional.py >> macro_panels.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\fetch_futures_institutional.py
 
 call :log "[stage]AAII sentiment (weekly Thursday XLS)"
-python tools\fetch_aaii_sentiment.py >> macro_panels.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\fetch_aaii_sentiment.py
 
 call :log "[stage]TW LEI panel (NDC monthly)"
-python tools\fetch_tw_lei_panel.py >> macro_panels.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\fetch_tw_lei_panel.py
 
 call :log "[stage]Valuation panel (TWSE PE incremental + Buffett)"
-python tools\build_valuation_panel.py >> macro_panels.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\build_valuation_panel.py
 
 call :log "[stage]Universe price refresh (evening pass, avoids midnight yfinance NaN-Close)"
-python tools\refresh_universe_prices.py >> macro_panels.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\refresh_universe_prices.py
 
 call :log "[stage]TW breadth panel (same-day rows)"
-python tools\build_tw_breadth.py >> macro_panels.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\build_tw_breadth.py
 
 call :log "[stage]Systemic chip panel (same-day TWII close for market-level tile)"
-python tools\build_systemic_chip_panel.py >> macro_panels.log 2>&1
+call "%~dp0tools\run_logged_stage.bat" tools\build_systemic_chip_panel.py
 
 call :log "Macro panels evening done"
 
-REM Best-effort: failures do not fail the task. Dawn run picks up gaps via
-REM systemic_chip dependency check.
-exit /b 0
+REM Finish all stages and expose any failure to Task Scheduler.
+if not "%SA_JOB_EXIT%"=="0" call :log "[DEGRADED] Failed stages:%SA_FAILED_STAGES%"
+exit /b %SA_JOB_EXIT%
 
 REM ISO-8601 timestamped log line; %~1 = message (see AGENTS.md ASCII-only rule)
 :log

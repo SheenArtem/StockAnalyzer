@@ -21,7 +21,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(r"c:\GIT\StockAnalyzer")
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from tools.quarterly_availability import read_market_journal
 JOURNAL = ROOT / "data_cache" / "backtest" / "trade_journal_qm_tw.parquet"
 OUT = ROOT / "reports" / "vfg2_by_year.csv"
 
@@ -112,7 +114,7 @@ def run_year(df_year):
 
 
 def main():
-    df = pd.read_parquet(JOURNAL)
+    df = read_market_journal(JOURNAL)
     df = df.dropna(subset=["fwd_40d", "fwd_40d_min", "fwd_40d_max", "entry_price", "atr_pct"])
     df["year"] = pd.to_datetime(df["week_end_date"]).dt.year
 

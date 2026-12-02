@@ -3,7 +3,7 @@
 1. `_render_summary` 必須在「總市值」旁邊顯示「總成本」，且數值對齊 `summarize()['cost']`。
 2. `app.py` 側邊欄功能模式以 `portfolio` 為第一個與預設選項，且不含已下架的 `notes` / `curation`。
 """
-import ast
+import pytest
 from pathlib import Path
 
 from streamlit.testing.v1 import AppTest
@@ -39,27 +39,20 @@ def test_render_summary_shows_total_cost_next_to_market_value():
     assert values['未實現損益'] == '+68,148.00'
 
 
-def test_app_sidebar_portfolio_is_first_and_default_without_notes_or_curation():
-    """靜態檢查 app.py 側邊欄選項順序、預設模式與已移除項目。"""
-    src = (Path(__file__).resolve().parent.parent / 'app.py').read_text(encoding='utf-8')
-    tree = ast.parse(src)
+@pytest.mark.parametrize(("report", "expected"), [(None, "portfolio"), ("sample", "ai_reports")])
+def test_sidebar_dispatches_normal_and_report_links(monkeypatch, local_web_client, report, expected):
+    import ai_reports_view
+    import portfolio_view
+    import streamlit as st
 
-    assigns = {}
-    default_mode = None
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            name = node.targets[0].id
-            if name in ('_mode_options', '_mode_idx_map'):
-                assigns[name] = ast.literal_eval(node.value)
-            elif name == '_current_mode' and isinstance(node.value, ast.Call):
-                if len(node.value.args) == 2 and ast.literal_eval(node.value.args[0]) == 'app_mode':
-                    default_mode = ast.literal_eval(node.value.args[1])
-
-    opts = assigns['_mode_options']
-    idx_map = assigns['_mode_idx_map']
-
-    assert opts[0] == 'portfolio', f'投資組合必須在最前面：{opts}'
-    assert 'notes' not in opts and 'curation' not in opts, f'知識庫與題材策展必須從 UI 下架：{opts}'
-    assert default_mode == 'portfolio', f'預設 app_mode 必須為 portfolio：{default_mode}'
-    assert idx_map.get('portfolio') == 0
-    assert idx_map.get('analysis') == opts.index('individual')
+    monkeypatch.setattr(portfolio_view, "render_portfolio", lambda: st.text("portfolio"))
+    monkeypatch.setattr(ai_reports_view, "render_ai_reports", lambda: st.text("ai_reports"))
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    if report:
+        app.query_params = {"report": report}
+    app.run()
+    assert not app.exception
+    mode = app.radio(key="mode_radio")
+    assert mode.value == expected and len(mode.options) == 5
+    assert any(item.value == expected for item in app.text)
+    assert app.session_state["app_mode"] == expected

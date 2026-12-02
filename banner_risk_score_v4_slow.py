@@ -81,12 +81,12 @@ YELLOW_THRESH = 50.0
 # 表格顯示用：把英文變數名翻成一般人看得懂的中文 + 一句解讀
 FEATURE_LABELS = {
     'buffett_indicator_us': {
-        'name': '美股巴菲特指標',
-        'desc': '美股總市值/GDP，越高代表估值越貴',
+        'name': 'S&P 500 指數／GDP 代理值',
+        'desc': '指數點數相對美國名目 GDP 的歷史位階',
     },
     'us_buffett_strict_rank': {
         'name': '美股估值嚴格分位',
-        'desc': 'CAPE 調整版 Buffett 排名，越高估值越貴',
+        'desc': '美國非金融公司股權市值占 GDP 的近十年百分位',
     },
     'us_durable_yoy': {
         'name': '美國耐久財訂單年增率',
@@ -101,8 +101,8 @@ FEATURE_LABELS = {
         'desc': '系統性金融壓力，越高代表信用越緊縮',
     },
     'buffett_rank_tw': {
-        'name': '台股巴菲特指標分位',
-        'desc': '台股總市值/GDP 排名，越高估值越貴',
+        'name': '加權指數十年百分位',
+        'desc': '加權指數收盤相對近十年交易日的位階',
     },
     'hyg_dollar_flow': {
         'name': '高收益債 ETF (HYG) 資金流',
@@ -326,7 +326,7 @@ def render(score: dict):
             <span style="margin-left:12px;opacity:0.7">8-feature dedup_top8 confirmation</span>
           </div>
           <div style="font-size:0.78rem;opacity:0.65;margin-top:4px">
-            <strong>主</strong>=美股巴菲特指標分位（IC 60d=-0.371，三 horizon 全最強的單一 leading 指標），
+            <strong>主</strong>=S&amp;P 500 指數／GDP 代理值（IC 60d=-0.371，三 horizon 全最強的單一 leading 指標），
             <strong>副</strong>=8 指標 composite 互補確認．
             informational tier (SOP-14)，<strong>僅供觀察，不接 portfolio rebalance</strong>
           </div>

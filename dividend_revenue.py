@@ -163,38 +163,18 @@ class DividendAnalyzer:
         }
 
         try:
-            dl = _get_finmind_loader()
             today = datetime.date.today()
-            start = today.strftime('%Y-%m-%d')
-            # 查詢未來 120 天的除息日
-            end = (today + datetime.timedelta(days=120)).strftime('%Y-%m-%d')
-
-            raw = dl.taiwan_stock_dividend(
-                stock_id=stock_id,
-                start_date=start,
-                end_date=end,
-            )
-            if raw is None or raw.empty:
+            events = self.get_dividend_history(stock_id, years=10)
+            dates = pd.to_datetime(events['ex_date'], errors='coerce')
+            within = dates.between(pd.Timestamp(today), pd.Timestamp(today + datetime.timedelta(days=120)))
+            if not within.any():
                 return default
-
-            # FinMind 欄位: date, stock_id, CashEarningsDistribution, ...
-            if 'date' not in raw.columns:
-                return default
-
-            raw['date'] = pd.to_datetime(raw['date'])
-            raw = raw.sort_values('date')
-            next_row = raw.iloc[0]
-
-            ex_date = next_row['date']
-            cash = float(next_row.get('CashEarningsDistribution', 0) or 0) + \
-                   float(next_row.get('CashStaticDistribution', 0) or 0)
-            stock_div = float(next_row.get('StockEarningsDistribution', 0) or 0) + \
-                        float(next_row.get('StockStaticDistribution', 0) or 0)
-            total = cash + stock_div
-
-            # 估算殖利率 (需要現價)
+            ex_date = dates[within].min()
+            same_day = events.loc[dates.eq(ex_date)]
+            cash = same_day['cash_dividend'].sum()
+            total = same_day['total_dividend'].sum()
             yield_pct = self._estimate_yield(stock_id, cash)
-            days_until = (ex_date.date() - today).days if hasattr(ex_date, 'date') else 0
+            days_until = (ex_date.date() - today).days
 
             return {
                 'has_upcoming': True,
@@ -234,6 +214,8 @@ class DividendAnalyzer:
         # Exclude future ex-dates (they can't have fill_days yet)
         today_str = datetime.date.today().strftime('%Y-%m-%d')
         past_df = df[df['ex_date'].notna() & (df['ex_date'] < today_str)]
+        if 'fill_evaluable' in past_df:
+            past_df = past_df[past_df['fill_evaluable'].eq(True)]
         if past_df.empty:
             return default
 
@@ -314,46 +296,46 @@ class DividendAnalyzer:
                 logger.error("HTML parse error for Goodinfo dividend: %s", exc)
                 return None
 
-        # Goodinfo 股利政策表通常在 id='tblDetail' 或包含「股利」的表格
-        table = None
-        for t in soup.find_all('table'):
-            header_text = t.get_text()
-            if '現金股利' in header_text and '股票股利' in header_text:
-                table = t
+        # Only use a layout with explicit columns. Amounts, dates and percentages
+        # elsewhere in the row cannot establish an ex-date or a fill duration.
+        labels = ('年度', '現金股利', '股票股利', '除息日', '填息天數')
+        for header in soup.find_all('tr'):
+            cells = header.find_all(['td', 'th'], recursive=False)
+            if any(c.get('colspan', '1') != '1' or c.get('rowspan', '1') != '1' for c in cells):
+                continue
+            headings = [c.get_text(strip=True).replace('除息交易日', '除息日') for c in cells]
+            columns = {label: i for i, name in enumerate(headings)
+                       for label in (*labels, '殖利率') if label in name}
+            if all(label in columns for label in labels):
                 break
-
-        if table is None:
-            logger.warning("Could not locate dividend table on Goodinfo for %s", stock_id)
+        else:
             return None
 
-        rows = table.find_all('tr')
+        rows = header.find_parent('table').find_all('tr')
         records = []
         current_year = datetime.date.today().year
         cutoff_year = current_year - years
 
         for row in rows:
-            cells = row.find_all(['td', 'th'])
-            if len(cells) < 5:
+            cells = row.find_all(['td', 'th'], recursive=False)
+            if len(cells) != len(headings):
                 continue
 
             cell_texts = [c.get_text(strip=True) for c in cells]
 
             # 第一欄通常是年度 (e.g., "113", "112" 或 "2024", "2023")
-            year_text = cell_texts[0]
+            year_text = cell_texts[columns['年度']]
             year_val = self._parse_year(year_text)
             if year_val is None or year_val < cutoff_year:
                 continue
 
-            # 嘗試從表格列提取: 現金股利, 股票股利, 合計, 除息日, 填息天數, 殖利率
-            # 各 Goodinfo 版面欄位位置可能不同，用安全取值
-            cash_div = self._safe_float(cell_texts, 1, 0.0)
-            stock_div = self._safe_float(cell_texts, 2, 0.0)
-            total_div = self._safe_float(cell_texts, 3, cash_div + stock_div)
-
-            # 除息日 / 填息天數 / 殖利率可能在不同欄位
-            ex_date_str = self._find_date_cell(cell_texts[4:])
-            fill_days_val = self._find_fill_days(cell_texts)
-            yield_val = self._find_yield(cell_texts)
+            cash_div = self._safe_float(cell_texts, columns['現金股利'])
+            stock_div = self._safe_float(cell_texts, columns['股票股利'])
+            total_div = cash_div + stock_div
+            ex_date_str = self._find_date_cell([cell_texts[columns['除息日']]])
+            fill_text = cell_texts[columns['填息天數']]
+            fill_days_val = self._find_fill_days(fill_text)
+            yield_val = self._safe_float(cell_texts, columns['殖利率']) if '殖利率' in columns else 0.
 
             records.append({
                 'year': year_val,
@@ -362,11 +344,24 @@ class DividendAnalyzer:
                 'total_dividend': total_div,
                 'ex_date': ex_date_str,
                 'fill_days': fill_days_val,
+                'fill_evaluable': fill_days_val is not None,
                 'yield_pct': yield_val,
             })
 
         if not records:
             return None
+
+        missing = [r for r in records if r['ex_date'] and r['fill_days'] is None]
+        if missing:
+            prices = {}
+            self._prefetch_prices_for_fill(stock_id, [
+                (r['year'], r['cash_dividend'], r['stock_dividend'], r['total_dividend'], r['ex_date'])
+                for r in missing], prices)
+            for r in missing:
+                r['fill_days'], r['yield_pct'] = self._compute_fill_days(
+                    stock_id, r['ex_date'], r['total_dividend'], prices, cash_dividend=r['cash_dividend'])
+                r['fill_evaluable'] = r['fill_days'] is not None or self._has_fill_window(
+                    prices.get(stock_id), r['ex_date'])
 
         df = pd.DataFrame(records)
         df = df.sort_values('year', ascending=False).reset_index(drop=True)
@@ -380,7 +375,7 @@ class DividendAnalyzer:
 
         Routes through cache_manager.get_cached_fundamentals which does:
           disk parquet cache (TTL 30d annual) -> MOPS REST API -> FinMind.
-        Then enriches with fill_days/yield_pct via yfinance prices
+        Then enriches with fill_days/yield_pct via original exchange closes
         (neither MOPS nor FinMind provides these directly).
         """
         try:
@@ -408,27 +403,42 @@ class DividendAnalyzer:
             if raw is None or raw.empty:
                 return None
 
-            # Shared price cache across all ex-dates for this stock
-            # to minimise yfinance downloads
+            # MOPS's date is the board resolution date. Only explicit ex-dates are
+            # eligible for fill statistics. FinMind has a separate cached dividend feed.
+            ex_columns = ['CashExDividendTradingDate', 'StockExDividendTradingDate']
+            def has_ex_dates(frame):
+                dates = frame.reindex(columns=ex_columns)
+                return any(pd.to_datetime(dates[c], errors='coerce').notna().any() for c in ex_columns)
+            if USE_MOPS and not has_ex_dates(raw):
+                try:
+                    dated = get_finmind_cached(dl, 'dividend', stock_id, 'taiwan_stock_dividend',
+                                               ttl_days=30, start_date_filter=start_date)
+                except Exception as exc:
+                    logger.warning('Ex-dividend dates unavailable for %s: %s', stock_id, exc)
+                    dated = None
+                if dated is not None and not dated.empty and has_ex_dates(dated):
+                    raw = dated
+
+            # Read the original close history once for all of this stock's ex-dates.
             price_cache = {}  # type: dict
 
             # First pass: collect all ex-dates and download a single wide
             # price window covering all of them
             ex_dates_info = []
             for _, r in raw.iterrows():
-                cash = float(r.get('CashEarningsDistribution', 0) or 0) + \
-                       float(r.get('CashStaticDistribution', 0) or 0)
-                stock_d = float(r.get('StockEarningsDistribution', 0) or 0) + \
-                          float(r.get('StockStaticDistribution', 0) or 0)
-                total = cash + stock_d
-                ex_date_val = str(r.get('date', ''))
-                year_val = None
-                if ex_date_val:
-                    try:
-                        year_val = pd.to_datetime(ex_date_val).year
-                    except Exception:
-                        pass
-                ex_dates_info.append((year_val, cash, stock_d, total, ex_date_val))
+                amounts = {}
+                for i, kind in enumerate(('Cash', 'Stock')):
+                    earnings = r.get(kind + 'EarningsDistribution')
+                    surplus = r.get(kind + 'StatutorySurplus', r.get(kind + 'StaticDistribution'))
+                    amount = pd.to_numeric(pd.Series([earnings, surplus]), errors='coerce').sum()
+                    if amount > 0:
+                        date = pd.to_datetime(r.get(ex_columns[i]), errors='coerce')
+                        ex_date = date.date().isoformat() if pd.notna(date) else None
+                        amounts.setdefault(ex_date, [0., 0.])[i] = float(amount)
+                for ex_date, (cash, stock_d) in amounts.items():
+                    event = pd.to_datetime(ex_date or r.get('date'), errors='coerce')
+                    year_val = event.year if pd.notna(event) else None
+                    ex_dates_info.append((year_val, cash, stock_d, cash + stock_d, ex_date))
 
             # Pre-download price data covering all ex-dates in one call
             self._prefetch_prices_for_fill(stock_id, ex_dates_info, price_cache)
@@ -436,7 +446,7 @@ class DividendAnalyzer:
             records = []
             for year_val, cash, stock_d, total, ex_date_val in ex_dates_info:
                 fill_days_val, yield_pct = self._compute_fill_days(
-                    stock_id, ex_date_val, total, price_cache,
+                    stock_id, ex_date_val, total, price_cache, cash_dividend=cash,
                 )
 
                 records.append({
@@ -446,6 +456,8 @@ class DividendAnalyzer:
                     'total_dividend': round(total, 2),
                     'ex_date': ex_date_val,
                     'fill_days': fill_days_val,
+                    'fill_evaluable': fill_days_val is not None or self._has_fill_window(
+                        price_cache.get(stock_id), ex_date_val),
                     'yield_pct': yield_pct,
                 })
 
@@ -463,54 +475,24 @@ class DividendAnalyzer:
     def _prefetch_prices_for_fill(self, stock_id: str,
                                    ex_dates_info: list,
                                    price_cache: dict) -> None:
-        """Download a single wide price window covering all ex-dates.
-
-        This avoids multiple yfinance downloads when computing fill_days
-        for many ex-dates of the same stock.
-        """
-        from yf_safe import yf_history  # yf.download 不是 thread-safe，見 yf_safe.py
-
+        """Read the original cash-market close history once for these dividend events."""
         today = datetime.date.today()
-        min_date = None
-        max_date = None
-
-        for _, _, _, _, ex_date_val in ex_dates_info:
-            if not ex_date_val:
-                continue
-            try:
-                d = pd.to_datetime(ex_date_val).date()
-            except Exception:
-                continue
-            if d >= today:
-                continue  # Skip future dates
-            start = d - datetime.timedelta(days=10)
-            end = min(today, d + datetime.timedelta(days=120))
-            if min_date is None or start < min_date:
-                min_date = start
-            if max_date is None or end > max_date:
-                max_date = end
-
-        if min_date is None or max_date is None:
-            return  # All dates are future or invalid
-
-        ticker_str = f"{stock_id}.TW"
+        past = [pd.Timestamp(row[4]).date() for row in ex_dates_info
+                if row[4] and pd.Timestamp(row[4]).date() < today]
+        if not past:
+            return
+        from technical_analysis import fetch_from_finmind, drop_unsettled_bars
+        start = min(past) - datetime.timedelta(days=30)
         try:
-            df_price = yf_history(
-                ticker_str,
-                start=min_date.strftime('%Y-%m-%d'),
-                end=max_date.strftime('%Y-%m-%d'),
-                progress=False, auto_adjust=True, timeout=30,
-            )
-            if df_price is not None and not df_price.empty:
-                if isinstance(df_price.columns, pd.MultiIndex):
-                    df_price.columns = df_price.columns.get_level_values(0)
-                price_cache[stock_id] = df_price
-                logger.info("Pre-fetched %d price rows for %s (%s to %s)",
-                            len(df_price), stock_id,
-                            min_date.strftime('%Y-%m-%d'),
-                            max_date.strftime('%Y-%m-%d'))
+            frame = fetch_from_finmind(stock_id, start_date=start.isoformat())
+            frame, _ = drop_unsettled_bars(frame, 'tw')
+            if not frame.empty:
+                frame = frame.loc[frame['Close'].gt(0) & frame['Volume'].gt(0)].sort_index()
+                frame = frame.loc[~frame.index.duplicated(keep='last')]
+            price_cache[stock_id] = frame
         except Exception as exc:
-            logger.warning("Price pre-fetch failed for %s: %s", stock_id, exc)
+            logger.warning('Original close history unavailable for %s: %s', stock_id, exc)
+            price_cache[stock_id] = pd.DataFrame()
 
     # -----------------------------------------------------------------
     # Parsing utilities
@@ -557,32 +539,11 @@ class DividendAnalyzer:
         return None
 
     @staticmethod
-    def _find_fill_days(cells: list) -> float | None:
-        """Try to locate fill-gap days in cell list (look for small integer near end)."""
+    def _find_fill_days(text: str) -> float | None:
+        """Parse a duration only in the provider's explicit fill-days column."""
         import re
-        # 填息天數通常是一個小正整數, 出現在較後面的欄位
-        for c in reversed(cells):
-            text = c.strip().replace(',', '')
-            if text == '-' or text == '' or text == '尚未填息':
-                continue
-            # 如果這個欄位包含「天」字
-            m = re.search(r'(\d+)\s*天?', text)
-            if m:
-                val = int(m.group(1))
-                if 0 < val < 1000:
-                    return float(val)
-        return None
-
-    @staticmethod
-    def _find_yield(cells: list) -> float:
-        """Try to locate yield percentage in cell list."""
-        import re
-        for c in reversed(cells):
-            text = c.strip().replace(',', '')
-            m = re.search(r'(\d+\.?\d*)\s*%', text)
-            if m:
-                return round(float(m.group(1)), 2)
-        return 0.0
+        match = re.fullmatch(r'(\d+)\s*(?:交易日|天|日)?', text.strip())
+        return float(match[1]) if match and int(match[1]) > 0 else None
 
     def _estimate_yield(self, stock_id: str, cash_dividend: float) -> float:
         """Estimate dividend yield by fetching current price from yfinance."""
@@ -599,9 +560,16 @@ class DividendAnalyzer:
             logger.warning("Could not estimate yield for %s: %s", stock_id, exc)
         return 0.0
 
+    @staticmethod
+    def _has_fill_window(prices, ex_date):
+        if prices is None or prices.empty or not ex_date:
+            return False
+        day = pd.Timestamp(ex_date)
+        return day in prices.index and prices.index.min() < day and len(prices.loc[day:]) >= 60
+
     def _compute_fill_days(self, stock_id: str, ex_date_str: str,
                            total_dividend: float,
-                           price_cache: dict | None = None) -> tuple:
+                           price_cache: dict | None = None, *, cash_dividend=None) -> tuple:
         """Compute fill-gap days and yield_pct for a single ex-dividend event.
 
         Fill gap (填息) = number of trading days after ex_date until the
@@ -626,8 +594,6 @@ class DividendAnalyzer:
             fill_days is None if the stock never recovered within 60 trading
             days, or if ex_date is in the future, or on data error.
         """
-        from yf_safe import yf_history  # yf.download 不是 thread-safe，見 yf_safe.py
-
         if not ex_date_str or total_dividend <= 0:
             return (None, 0.0)
 
@@ -641,69 +607,13 @@ class DividendAnalyzer:
             # Future ex-date -- cannot compute
             return (None, 0.0)
 
-        # We need prices from ~5 trading days before ex_date to ~90 calendar
-        # days after.  Download a wide window and reuse via cache.
-        ticker_str = f"{stock_id}.TW"
         if price_cache is None:
             price_cache = {}
-
         if stock_id not in price_cache:
-            # Download enough history to cover all ex-dates in recent years
-            dl_start = (ex_date - datetime.timedelta(days=10)).strftime('%Y-%m-%d')
-            # End at today or ex_date + 120 days (whichever is earlier)
-            dl_end_date = min(today, ex_date + datetime.timedelta(days=120))
-            dl_end = dl_end_date.strftime('%Y-%m-%d')
-            try:
-                df_price = yf_history(
-                    ticker_str, start=dl_start, end=dl_end,
-                    progress=False, auto_adjust=True, timeout=30,
-                )
-                if df_price is not None and not df_price.empty:
-                    # Flatten MultiIndex columns if present (yfinance >= 0.2.x)
-                    if isinstance(df_price.columns, pd.MultiIndex):
-                        df_price.columns = df_price.columns.get_level_values(0)
-                    price_cache[stock_id] = df_price
-                else:
-                    return (None, 0.0)
-            except Exception as exc:
-                logger.warning("yfinance download failed for %s: %s", ticker_str, exc)
-                return (None, 0.0)
-        else:
-            # Check if cached data covers this ex-date window; extend if not
-            cached_df = price_cache[stock_id]
-            need_start = ex_date - datetime.timedelta(days=10)
-            need_end = min(today, ex_date + datetime.timedelta(days=120))
-            cached_start = cached_df.index.min().date() if len(cached_df) > 0 else today
-            cached_end = cached_df.index.max().date() if len(cached_df) > 0 else today
-
-            if need_start < cached_start or need_end > cached_end:
-                # Re-download with wider window
-                new_start = min(need_start, cached_start) - datetime.timedelta(days=5)
-                new_end = max(need_end, cached_end) + datetime.timedelta(days=5)
-                new_end = min(new_end, today)
-                try:
-                    df_price = yf_history(
-                        ticker_str,
-                        start=new_start.strftime('%Y-%m-%d'),
-                        end=new_end.strftime('%Y-%m-%d'),
-                        progress=False, auto_adjust=True, timeout=30,
-                    )
-                    if df_price is not None and not df_price.empty:
-                        if isinstance(df_price.columns, pd.MultiIndex):
-                            df_price.columns = df_price.columns.get_level_values(0)
-                        price_cache[stock_id] = df_price
-                    else:
-                        return (None, 0.0)
-                except Exception as exc:
-                    logger.warning("yfinance re-download failed for %s: %s",
-                                   ticker_str, exc)
-                    return (None, 0.0)
-
-        df_price = price_cache[stock_id]
-
-        # Ensure index is DatetimeIndex
-        if not isinstance(df_price.index, pd.DatetimeIndex):
-            df_price.index = pd.to_datetime(df_price.index)
+            self._prefetch_prices_for_fill(stock_id, [(None, 0, 0, total_dividend, ex_date_str)], price_cache)
+        df_price = price_cache.get(stock_id)
+        if df_price is None or df_price.empty or pd.Timestamp(ex_date) not in df_price.index:
+            return (None, 0.0)
 
         # Find the closing price on the last trading day BEFORE ex_date
         ex_dt = pd.Timestamp(ex_date)
@@ -716,8 +626,8 @@ class DividendAnalyzer:
         if pre_ex_close <= 0:
             return (None, 0.0)
 
-        # yield_pct = total_dividend / pre_ex_close * 100
-        yield_pct = round(total_dividend / pre_ex_close * 100, 2)
+        cash = total_dividend if cash_dividend is None else cash_dividend
+        yield_pct = round(cash / pre_ex_close * 100, 2)
 
         # Count trading days from ex_date onward until close >= pre_ex_close
         after_ex = df_price[df_price.index >= ex_dt]
