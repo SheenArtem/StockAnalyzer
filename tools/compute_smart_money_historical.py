@@ -24,6 +24,7 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from tools.tw_panel import PANEL_FINGERPRINT, price_fingerprint, read_price_derived, usable_bars
 
 CHIP_DIR = ROOT / "data_cache" / "chip_history"
 BACKTEST_DIR = ROOT / "data_cache" / "backtest"
@@ -46,7 +47,12 @@ def load_inst() -> pd.DataFrame:
 def load_avg_tv() -> pd.DataFrame:
     """Load pre-computed indicators for avg_tv_60d (fallback 20d if needed)."""
     logger.info("Loading indicators for avg_tv_60d normalization...")
-    df = pd.read_parquet(BACKTEST_DIR / "value_sim_indicators.parquet")
+    prices = usable_bars(pd.read_parquet(BACKTEST_DIR / "ohlcv_tw.parquet"))
+    fingerprint = price_fingerprint(prices)
+    del prices
+    df = read_price_derived(BACKTEST_DIR / "value_sim_indicators.parquet", fingerprint)
+    if df is None:
+        raise ValueError("Refresh the Taiwan price panels before calculating SmartMoney")
     df['date'] = pd.to_datetime(df['date'])
     return df[['stock_id', 'date', 'avg_tv_60d']]
 
@@ -163,6 +169,7 @@ def main():
                 merged['smart_money_score'].max())
 
     out = BACKTEST_DIR / "smart_money_scores.parquet"
+    merged.attrs[PANEL_FINGERPRINT] = tv.attrs[PANEL_FINGERPRINT]
     merged.to_parquet(out)
     logger.info("Saved: %s (%d rows, %d stocks, %s to %s)",
                 out, len(merged), merged['stock_id'].nunique(),

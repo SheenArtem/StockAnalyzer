@@ -261,3 +261,16 @@ def test_public_library_matches_real_reports_and_marks_legacy_content(tmp_path, 
     assert not (dst / 'ai' / 'draft.html').exists()
     index = publish_reports.build_index(dst)
     assert official in index and obsolete not in index
+
+
+def test_ai_macro_context_identifies_the_actual_valuation_inputs(tmp_path, monkeypatch):
+    from banner_risk_score_v4_slow import FEATURE_LABELS
+
+    monkeypatch.setattr(ai_report, '__file__', str(tmp_path / 'ai_report.py'))
+    directory = tmp_path / 'data' / 'macro'
+    directory.mkdir(parents=True)
+    pd.DataFrame([dict(date='2026-12-02', tw_market_pe=20., tw_market_pb=3.,
+                       tw_market_yield=2., buffett_rank_tw=93.)]).to_parquet(directory / 'valuation_panel.parquet')
+    assert '加權指數近十年百分位 P93' in ai_report._build_macro_context('3324.TWO')
+    assert '加權指數' in FEATURE_LABELS['buffett_rank_tw']['name']
+    assert 'S&P 500' in FEATURE_LABELS['buffett_indicator_us']['name']

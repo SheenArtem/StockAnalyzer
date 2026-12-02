@@ -42,6 +42,8 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from tools.quarterly_availability import latest_published, prepare_quarters
+from tools.tw_panel import PANEL_FINGERPRINT, price_fingerprint, read_price_derived, usable_bars, weekly_price_sessions
 
 DATA_DIR = ROOT / "data_cache" / "backtest"
 OUT_PATH = DATA_DIR / "trade_journal_value_tw.parquet"
@@ -77,7 +79,7 @@ def load_ohlcv() -> pd.DataFrame:
     for col in ['Open', 'High', 'Low', 'Close', 'Volume']:
         df[col] = pd.to_numeric(df[col], errors='coerce')
     logger.info("  OHLCV: %d rows, %d stocks", len(df), df['stock_id'].nunique())
-    return df
+    return usable_bars(df)
 
 
 def load_quality_scores() -> pd.DataFrame:
@@ -109,7 +111,7 @@ def load_income_eps() -> pd.DataFrame:
     return eps[['stock_id', 'date', 'eps_q', 'eps_ttm']]
 
 
-def load_smart_money_scores() -> pd.DataFrame:
+def load_smart_money_scores(fingerprint) -> pd.DataFrame:
     """Load pre-computed SmartMoney scores from compute_smart_money_historical.py.
 
     Returns DataFrame with columns [stock_id, week_end_date, smart_money_score, ...].
@@ -120,7 +122,10 @@ def load_smart_money_scores() -> pd.DataFrame:
         logger.warning("smart_money_scores.parquet not found, using placeholder 50")
         return pd.DataFrame()
     logger.info("Loading smart_money_scores...")
-    df = pd.read_parquet(p)
+    df = read_price_derived(p, fingerprint)
+    if df is None:
+        logger.warning("SmartMoney is missing verified price provenance; using neutral 50")
+        return pd.DataFrame()
     df['week_end_date'] = pd.to_datetime(df['week_end_date'])
     logger.info("  %d rows, %d stocks, %s - %s", len(df), df['stock_id'].nunique(),
                 df['week_end_date'].min().date() if len(df) else None,
@@ -349,6 +354,9 @@ def run_simulation(
     save_snapshot: bool = False,
     smart_money: pd.DataFrame | None = None,
     revenue_monthly: pd.DataFrame | None = None,
+    filings_path=None,
+    allow_partial_publications=False,
+    _prepared_quarters=None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Main weekly simulation.
 
@@ -359,12 +367,14 @@ def run_simulation(
                   (for fair factor threshold / weight testing like VF-VA / VF-VF).
                   Empty DataFrame if save_snapshot=False.
     """
-    # Build scan dates from 2330 trading days
-    ref_dates = ohlcv[ohlcv['stock_id'] == '2330'].sort_values('date')['date']
-    ref_series = pd.Series(ref_dates.values, index=pd.DatetimeIndex(ref_dates.values))
-    weekly = ref_series.resample('W-FRI').last().dropna()
-    weekly = weekly[(weekly >= start_date) & (weekly <= end_date)]
-    scan_dates = weekly.values
+    if _prepared_quarters is None:
+        _prepared_quarters = prepare_quarters(
+            [('quality', quality_scores), ('EPS', eps_ttm), ('BVPS', bvps)],
+            DATA_DIR.parent / 'transcripts' / '_meta', filings_path,
+            start_date, end_date, allow_partial_publications)
+    qs_sorted, eps_sorted, bvps_sorted = _prepared_quarters
+
+    scan_dates = weekly_price_sessions(ohlcv, DATA_DIR.parent / 'TAIEX_price.parquet', start_date, end_date)
     logger.info("Weekly scan dates: %d weeks (%s to %s)", len(scan_dates),
                 pd.Timestamp(scan_dates[0]).date(), pd.Timestamp(scan_dates[-1]).date())
 
@@ -378,11 +388,6 @@ def run_simulation(
         on=['stock_id', 'date'],
         how='left',
     )
-
-    # Sort quality_scores / eps / bvps for PIT lookup
-    qs_sorted = quality_scores.sort_values(['stock_id', 'date'])
-    eps_sorted = eps_ttm.sort_values(['stock_id', 'date'])
-    bvps_sorted = bvps.sort_values(['stock_id', 'date'])
 
     # Monthly revenue_score override (VF-VC: 1m YoY 須月度更新才有 alpha)
     rm_sorted = None
@@ -408,13 +413,7 @@ def run_simulation(
             weeks_no_picks += 1
             continue
 
-        # PIT lookup: quality_scores (last quarter <= d)
-        qs_pit = (
-            qs_sorted[qs_sorted['date'] <= d]
-            .groupby('stock_id')
-            .last()
-            .reset_index()
-        )
+        qs_pit = latest_published(qs_sorted, d)
         snap = snap.merge(
             qs_pit[['stock_id', 'f_score', 'z_score',
                     'quality_score', 'revenue_score']],
@@ -439,11 +438,11 @@ def run_simulation(
             snap = snap.drop(columns=['revenue_score_monthly'])
 
         # PIT lookup: EPS TTM
-        eps_pit = eps_sorted[eps_sorted['date'] <= d].groupby('stock_id').last().reset_index()
+        eps_pit = latest_published(eps_sorted, d)
         snap = snap.merge(eps_pit[['stock_id', 'eps_ttm']], on='stock_id', how='left')
 
         # PIT lookup: BVPS
-        bvps_pit = bvps_sorted[bvps_sorted['date'] <= d].groupby('stock_id').last().reset_index()
+        bvps_pit = latest_published(bvps_sorted, d)
         snap = snap.merge(bvps_pit[['stock_id', 'bvps']], on='stock_id', how='left')
 
         # PE = Close / eps_ttm (only if eps_ttm > 0)
@@ -586,32 +585,47 @@ def main():
                     help="snapshot 輸出檔（預設同 --out 但加 _snapshot 後綴）")
     ap.add_argument("--recompute", action="store_true",
                     help="強制重算 indicators + fwd_returns（略過 cache）")
+    ap.add_argument('--quarterly-filings', type=Path, help='Evidence CSV/parquet: stock_id, quarter_end, published_at, source')
+    ap.add_argument('--allow-partial-publications', action='store_true',
+                    help='Research only: permits incomplete filing coverage; select an independent output directory')
     args = ap.parse_args()
+    if args.allow_partial_publications:
+        destinations = [Path(args.out)]
+        if args.snapshot_out:
+            destinations.append(Path(args.snapshot_out))
+        if any(p.resolve().is_relative_to(DATA_DIR.resolve()) for p in destinations):
+            ap.error('Partial-publication research must use an independent --out directory outside backtest/')
 
-    ohlcv = load_ohlcv()
     quality_scores = load_quality_scores()
     eps_ttm = load_income_eps()
     bvps = load_balance_bvps()
+    quarters = prepare_quarters(
+        [('quality', quality_scores), ('EPS', eps_ttm), ('BVPS', bvps)],
+        DATA_DIR.parent / 'transcripts' / '_meta', args.quarterly_filings,
+        args.start, args.end, args.allow_partial_publications)
+    ohlcv = load_ohlcv()
 
     # Cache precomputed indicators + forward returns (takes 10+ min on first run)
+    from tools.refresh_backtest_panels import _atomic_to_parquet
     IND_CACHE = DATA_DIR / "value_sim_indicators.parquet"
     FWD_CACHE = DATA_DIR / "value_sim_fwd_returns.parquet"
-    if IND_CACHE.exists() and not args.recompute:
-        logger.info("Loading cached indicators from %s", IND_CACHE)
-        indicators = pd.read_parquet(IND_CACHE)
-    else:
+    fingerprint = price_fingerprint(ohlcv)
+    indicators = None if args.recompute else read_price_derived(IND_CACHE, fingerprint)
+    if indicators is None:
         indicators = precompute_indicators(ohlcv)
-        indicators.to_parquet(IND_CACHE)
-        logger.info("Saved indicators cache: %s", IND_CACHE)
-    if FWD_CACHE.exists() and not args.recompute:
-        logger.info("Loading cached fwd_returns from %s", FWD_CACHE)
-        fwd_returns = pd.read_parquet(FWD_CACHE)
-    else:
+        if not args.allow_partial_publications:
+            indicators.attrs[PANEL_FINGERPRINT] = fingerprint
+            _atomic_to_parquet(indicators, IND_CACHE)
+            logger.info("Saved indicators cache: %s", IND_CACHE)
+    fwd_returns = None if args.recompute else read_price_derived(FWD_CACHE, fingerprint)
+    if fwd_returns is None:
         fwd_returns = precompute_forward_returns(ohlcv)
-        fwd_returns.to_parquet(FWD_CACHE)
-        logger.info("Saved fwd_returns cache: %s", FWD_CACHE)
+        if not args.allow_partial_publications:
+            fwd_returns.attrs[PANEL_FINGERPRINT] = fingerprint
+            _atomic_to_parquet(fwd_returns, FWD_CACHE)
+            logger.info("Saved fwd_returns cache: %s", FWD_CACHE)
 
-    smart_money = load_smart_money_scores()
+    smart_money = load_smart_money_scores(fingerprint)
 
     # Monthly revenue_score override (VF-VC P3-a)
     RM_PATH = DATA_DIR / "revenue_scores_monthly.parquet"
@@ -635,6 +649,9 @@ def main():
         save_snapshot=args.save_snapshot,
         smart_money=smart_money if not smart_money.empty else None,
         revenue_monthly=revenue_monthly,
+        filings_path=args.quarterly_filings,
+        allow_partial_publications=args.allow_partial_publications,
+        _prepared_quarters=quarters,
     )
 
     if journal.empty:
@@ -643,6 +660,7 @@ def main():
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    journal['publication_scope'] = 'partial_research' if args.allow_partial_publications else 'coverage_checked'
     journal.to_parquet(out_path)
     logger.info("Saved journal: %s (%d rows, %d weeks, %d unique stocks)",
                 out_path, len(journal), journal['week_end_date'].nunique(),
@@ -652,6 +670,8 @@ def main():
         snap_path = Path(args.snapshot_out) if args.snapshot_out else (
             out_path.with_name(out_path.stem + "_snapshot" + out_path.suffix)
         )
+        snapshot['publication_scope'] = journal['publication_scope'].iloc[0]
+        snap_path.parent.mkdir(parents=True, exist_ok=True)
         snapshot.to_parquet(snap_path)
         logger.info("Saved snapshot: %s (%d rows, %d weeks, %d unique stocks)",
                     snap_path, len(snapshot), snapshot['week_end_date'].nunique(),

@@ -21,7 +21,7 @@ trigger_score 歷史累積在 data/latest/position_history.json，每日 scanner
 資料來源：
   - 價格/技術：load_and_resample + calculate_all_indicators（既有）
   - trend_score：TechnicalAnalyzer.run_analysis（既有）
-  - 月營收：DividendRevenueAnalyzer.get_monthly_revenue（既有）
+  - 月營收：RevenueTracker.get_monthly_revenue
 
 Usage:
     python position_monitor.py              # 跑一次監控
@@ -388,18 +388,21 @@ def _check_fscore_drop(stock_id):
 def _check_revenue_yoy_neg2(stock_id):
     """月營收 YoY 連續 2 月轉負（台股）。"""
     try:
-        from dividend_revenue import DividendRevenueAnalyzer
-        dra = DividendRevenueAnalyzer()
+        from dividend_revenue import RevenueTracker
+        dra = RevenueTracker()
         df = dra.get_monthly_revenue(stock_id, months=3)
     except Exception as e:
         logger.debug("Revenue fetch failed for %s: %s", stock_id, e)
         return None
-    if df is None or df.empty or 'yoy_pct' not in df.columns or len(df) < 2:
+    if df is None or not {'year_month', 'yoy_pct'}.issubset(df.columns) or len(df) < 2:
         return None
-    last2 = df['yoy_pct'].head(2).tolist()
     try:
-        last2 = [float(x) for x in last2]
-    except Exception:
+        recent = df.sort_values('year_month', ascending=False).drop_duplicates('year_month').head(2)
+        months = pd.PeriodIndex(recent['year_month'], freq='M')
+        if len(months) != 2 or months[0] != months[1] + 1:
+            return None
+        last2 = [float(x) for x in recent['yoy_pct']]
+    except (TypeError, ValueError):
         return None
     if all(y < 0 for y in last2):
         return {

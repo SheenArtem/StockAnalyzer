@@ -1984,7 +1984,7 @@ def _build_macro_context(ticker):
                 lines.append(
                     f"大盤位階 (as of {str(r['date'])[:10]}): 台股 PE {r['tw_market_pe']:.1f} / "
                     f"PB {r['tw_market_pb']:.2f} / 殖利率 {r['tw_market_yield']:.2f}% / "
-                    f"巴菲特指標百分位 {r['buffett_rank_tw']:.0f}%ile (越高=越貴)")
+                    f"加權指數近十年百分位 P{r['buffett_rank_tw']:.0f}")
         # 廣度
         bp = repo / 'data' / 'breadth' / 'tw_breadth.parquet'
         if bp.exists():

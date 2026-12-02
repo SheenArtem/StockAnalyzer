@@ -40,7 +40,14 @@ def ticker_from_price_csv(path) -> str:
     return Path(path).stem.replace(_PRICE_SUFFIX, '')
 
 
+def legacy_otc_aliases(tickers):
+    """Only a numeric sibling establishes the known .TWO cache-key collision."""
+    tickers = set(tickers)
+    return {s for s in tickers if s.endswith('O') and s[:-1].isdigit() and s[:-1] in tickers}
+
+
 def tw_price_csvs(cache_dir) -> list[Path]:
     """回傳 cache_dir 下所有台股 *_price.csv（已排序，美股已濾除）。"""
-    return sorted(f for f in Path(cache_dir).glob('*_price.csv')
-                  if is_tw_ticker(ticker_from_price_csv(f)))
+    paths = {ticker_from_price_csv(f): f for f in Path(cache_dir).glob('*_price.csv')}
+    aliases = legacy_otc_aliases(paths)
+    return sorted(f for ticker, f in paths.items() if is_tw_ticker(ticker) and ticker not in aliases)

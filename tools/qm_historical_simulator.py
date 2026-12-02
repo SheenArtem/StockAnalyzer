@@ -41,6 +41,8 @@ import pandas as pd
 
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT))
+from tools.quarterly_availability import latest_published, prepare_quarters
+from tools.tw_panel import usable_bars, weekly_price_sessions
 
 DATA_DIR = _ROOT / "data_cache" / "backtest"
 OUT_PATH = DATA_DIR / "trade_journal_qm_tw.parquet"  # legacy alias (mixed mode)
@@ -82,7 +84,7 @@ def load_ohlcv():
     for col in ['Open', 'High', 'Low', 'Close', 'Volume']:
         df[col] = pd.to_numeric(df[col], errors='coerce')
     logger.info("  OHLCV: %d rows, %d stocks", len(df), df['stock_id'].nunique())
-    return df
+    return usable_bars(df)
 
 
 def load_quality_scores():
@@ -464,6 +466,9 @@ def run_simulation(
     end_date: str,
     debug: bool = False,
     mode: str = 'mixed',
+    filings_path=None,
+    allow_partial_publications=False,
+    _prepared_quarters=None,
 ) -> pd.DataFrame:
     """
     For each weekly scan date, simulate QM Stage 1 + Stage 2 and record picks.
@@ -473,12 +478,15 @@ def run_simulation(
               Controls which VF-6 entry gate is applied after top50 selection.
               See module docstring for exact definitions.
     """
-    # --- Build weekly scan dates from actual trading days ---
-    ref_dates = ohlcv[ohlcv['stock_id'] == '2330'].sort_values('date')['date']
-    ref_series = pd.Series(ref_dates.values, index=pd.DatetimeIndex(ref_dates.values))
-    weekly = ref_series.resample('W-FRI').last().dropna()
-    weekly = weekly[(weekly >= start_date) & (weekly <= end_date)]
-    scan_dates = weekly.values
+    univ_set = set(universe)
+    if _prepared_quarters is None:
+        _prepared_quarters = prepare_quarters(
+            [('quality', quality_scores.loc[quality_scores['stock_id'].isin(univ_set)])],
+            DATA_DIR.parent / 'transcripts' / '_meta', filings_path,
+            start_date, end_date, allow_partial_publications)
+    qs_sorted, = _prepared_quarters
+
+    scan_dates = weekly_price_sessions(ohlcv, DATA_DIR.parent / 'TAIEX_price.parquet', start_date, end_date)
     logger.info("Weekly scan dates: %d weeks (%s to %s)", len(scan_dates),
                 pd.Timestamp(scan_dates[0]).date(), pd.Timestamp(scan_dates[-1]).date())
 
@@ -486,17 +494,12 @@ def run_simulation(
         scan_dates = scan_dates[:10]
         logger.info("DEBUG mode: only processing %d weeks", len(scan_dates))
 
-    univ_set = set(universe)
-
     # Merge indicators with forward returns once (big join)
     ind_fwd = indicators.merge(
         fwd_returns.drop(columns=['Close', 'Volume'], errors='ignore'),
         on=['stock_id', 'date'],
         how='left',
     )
-
-    # Sort quality_scores for PIT lookup (merge_asof per stock)
-    qs_sorted = quality_scores.sort_values(['stock_id', 'date'])
 
     all_picks = []
     stats_weeks_processed = 0
@@ -535,13 +538,7 @@ def run_simulation(
             continue
 
         # ---- PIT quality score lookup ----
-        # For date d, find the most recent quarter end <= d for each stock
-        qs_pit = (
-            qs_sorted[qs_sorted['date'] <= d]
-            .groupby('stock_id')
-            .last()
-            .reset_index()
-        )
+        qs_pit = latest_published(qs_sorted, d)
         snap = snap.merge(
             qs_pit[['stock_id', 'f_score', 'quality_score', 'combined_score']],
             on='stock_id',
@@ -1006,7 +1003,12 @@ def main():
             '  all        = run all three modes sequentially'
         ),
     )
+    parser.add_argument('--quarterly-filings', type=Path, help='Evidence CSV/parquet: stock_id, quarter_end, published_at, source')
+    parser.add_argument('--partial-output-dir', type=Path,
+                        help='Research only: permits incomplete filing coverage in an independent directory')
     args = parser.parse_args()
+    if args.partial_output_dir and args.partial_output_dir.resolve().is_relative_to(DATA_DIR.resolve()):
+        parser.error('Partial-publication research must use a directory outside backtest/')
 
     modes_to_run = ['mixed', 'pure_right', 'pure_left'] if args.mode == 'all' else [args.mode]
 
@@ -1014,11 +1016,15 @@ def main():
                 args.start, args.end, args.mode, " [DEBUG]" if args.debug else "")
 
     # --- Load (once, shared across modes) ---
-    ohlcv = load_ohlcv()
     quality_scores = load_quality_scores()
     universe = load_top300()
 
     univ_set = set(universe)
+    quarters = prepare_quarters(
+        [('quality', quality_scores.loc[quality_scores['stock_id'].isin(univ_set)])],
+        DATA_DIR.parent / 'transcripts' / '_meta', args.quarterly_filings,
+        args.start, args.end, args.partial_output_dir is not None)
+    ohlcv = load_ohlcv()
     ohlcv_univ = ohlcv[ohlcv['stock_id'].isin(univ_set)].copy()
     logger.info("Universe OHLCV: %d stocks, %d rows", ohlcv_univ['stock_id'].nunique(), len(ohlcv_univ))
 
@@ -1048,6 +1054,9 @@ def main():
             end_date=args.end,
             debug=args.debug,
             mode=mode,
+            filings_path=args.quarterly_filings,
+            allow_partial_publications=args.partial_output_dir is not None,
+            _prepared_quarters=quarters,
         )
 
         if journal.empty:
@@ -1061,19 +1070,22 @@ def main():
 
         if not args.debug:
             out_path = OUT_PATHS[mode]
+            if args.partial_output_dir:
+                out_path = args.partial_output_dir / out_path.name
+            journal['publication_scope'] = 'partial_research' if args.partial_output_dir else 'coverage_checked'
             out_path.parent.mkdir(parents=True, exist_ok=True)
             journal.to_parquet(out_path, index=False)
             logger.info("Saved: %s (%d rows)", out_path, len(journal))
 
             # mixed mode: also write the legacy alias (OUT_PATH) so G1/G2 scripts don't break
-            if mode == 'mixed':
+            if mode == 'mixed' and not args.partial_output_dir:
                 journal.to_parquet(OUT_PATH, index=False)
                 logger.info("Saved alias: %s (%d rows)", OUT_PATH, len(journal))
         else:
             logger.info("[DEBUG] skipping save for mode=%s", mode)
 
     # --- Sanity Report (VF-6) ---
-    if len(journals) >= 2 and not args.debug:
+    if len(journals) >= 2 and not args.debug and not args.partial_output_dir:
         _write_vf6_sanity_report(journals, args)
 
     logger.info("Done.")

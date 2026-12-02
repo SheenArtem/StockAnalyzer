@@ -13,12 +13,15 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from tools.quarterly_availability import read_market_journal
 BACKTEST = ROOT / "data_cache" / "backtest"
 REPORTS = ROOT / "reports"
 REPORTS.mkdir(exist_ok=True)
@@ -36,7 +39,7 @@ MODES = {
 def load_journals() -> dict[str, pd.DataFrame]:
     out: dict[str, pd.DataFrame] = {}
     for k, p in MODES.items():
-        df = pd.read_parquet(p)
+        df = read_market_journal(p)
         df["week_end_date"] = pd.to_datetime(df["week_end_date"])
         out[k] = df.sort_values(["week_end_date", "stock_id"]).reset_index(drop=True)
     return out

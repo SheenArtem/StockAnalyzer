@@ -42,6 +42,7 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from tools.quarterly_availability import read_market_journal
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s",
                     datefmt="%H:%M:%S")
@@ -147,7 +148,7 @@ def compute_yearly_metrics(df: pd.DataFrame, weight: pd.Series, year: int,
 # --------------------------------------------------------------------
 def main():
     logger.info("Loading trade_journal: %s", JOURNAL)
-    df = pd.read_parquet(JOURNAL)
+    df = read_market_journal(JOURNAL)
     logger.info("Rows: %d, date: %s - %s", len(df),
                 df['week_end_date'].min().date(), df['week_end_date'].max().date())
     df = df.dropna(subset=['fwd_20d', 'regime']).copy()

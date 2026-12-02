@@ -265,6 +265,16 @@ FinMind 有 `taiwan_stock_capital_reduction_reference_price`，抽 24 檔 / 41 �
 5. ⚠️ **官方原始價序列有 `close == 0.00` 的停牌列**（`1529` / `1472` 各 4/40 列）。
    `raw × factor` 不會修掉它，消費端必須先剔除非正值收盤再算報酬。
 
+## 歷史選股的台股季報公告日
+
+Value 與 QM 模擬器依個股財報公布日選取當時可見的最新季報。交易日掃描至早在公布日的次日採用，以涵蓋盤後公告。未核實公布日的財報列會排除。
+
+- 內建證據取自 `data_cache/transcripts/_meta` 中明確指出公司在該日公布特定年度與季別財報的紀錄。2026-12-02 盤點只有 8 家公司、81 個公司季度，無法代表全市場。
+- 兩個 CLI 均接受 `--quarterly-filings PATH`。CSV 或 parquet 須含 `stock_id`（字串）、`quarter_end`（季末）、`published_at`（實際公告日或含時區的時間）、`source`（可核對的公告識別碼或來源）。公布日以台北時間認定，法定截止日及季末都無法替代實際公告。
+- 預設逐季檢查研究期間及前一季，至少 80% 有財務列的公司須具備公告證據。Value 的品質、EPS、BVPS 分別檢查。局部研究須指定獨立輸出，Value 用 `--allow-partial-publications --out PATH`，QM 用 `--partial-output-dir DIR`。局部結果受公告樣本選擇偏誤影響。
+- 2026-12-02 以前產生的 Value、QM 交易日誌、快照與衍生研究報告含有季報前視偏誤，例如 2330 的 2025Q3 財報在 10 月 16 日下午公布，舊快照在 10 月 3 日已使用。正式研究入口要求重新產生且標記 `publication_scope=coverage_checked` 的成品。舊報告保留作為歷史紀錄，績效結論待重驗。
+- 目前財務值來自現有快照，公告日期只約束可使用的財報季別。缺少每次公告的原始財務版本時，後續重編仍可能影響回測。
+
 ## Cache Strategy
 
 - 盤中 (09:00-13:30) TTL 5min / 盤後 TTL full day
@@ -380,27 +390,12 @@ yfinance `00981A.TW` 可用、裸 `00981A` **404**；mis.twse 即時報價**不�
 3. **`twse_api.py` 的 6 處批次報表列過濾** —— 那些餵大盤廣度／系統性籌碼**聚合**，
    放 ETF 進去會污染統計（2026-08-02 才修過美股混入台股廣度）。
 
-### ⚠️ 未修的相鄰缺陷：`.TWO` cache key 被吃掉點號（99 檔，**有讀者、內容不重複**）
+### 上櫃舊 cache 別名與日線 panel
 
-`cache_manager._get_path` 先 `replace('.TW','')` 再 `replace('.TWO','')`，所以
-`3324.TWO` 會寫成 `3324O_price.csv`。實測 **99 個**這種檔，全部都有全數字兄弟檔。
+舊版將 `3324.TWO` 寫成 `3324O_price.csv`。盤點的 99 個別名全部都有全數字兄弟檔，在舊 OHLCV panel 中被計為另外 99 檔、368,292 列。85 份別名歷史較長、14 份較短，應保留原始 CSV 供比對。
 
-⚠️ **2026-08-05 獨立審查訂正（finding F1）—— 本段初版寫的兩句話都是錯的**，
-而且錯的方向會害人：照初版的說法會以為可以直接刪檔。實測結果：
+寫入快取時使用 `ticker_market.tw_core` 正規化代號。從 CSV 建立台股 universe 及完整或增量發布 panel 時，僅在純數字兄弟檔或代號存在時排除對應的 `O` 別名。panel 一併剔除價格非正、成交量無效、開收盤落在高低價之外的列。原始 CSV 仍供逐筆查證。完整重建使用 `tools/refresh_backtest_panels.py`。
 
-- **不是「重複品」**：99 對裡 **85 個 `*O` 檔比全數字兄弟檔更長**、14 個更短、
-  **0 個一樣長**（例：`1785O` 4,472 列 vs `1785` 2,410 列）。那是 `.TWO` 路徑抓到的
-  另一份、通常更長的序列。
-- **不是「沒有東西在讀」**：`tools/tw_universe.is_tw_ticker` 的 regex `^\d{4,6}[A-Z]?$`
-  **會 match `1785O`**，所以 `tw_price_csvs(data_cache)` 回 **2,064 檔（含這 99 個）**，
-  而 `data_cache/backtest/ohlcv_tw.parquet` 就把它們當**獨立 ticker** 收進去，貢獻
-  **368,292 列**（2007-12-28 ~ 2026-04-08 凍結），且 99 個的全數字兄弟檔**全部也在**
-  → **同一檔股票在 panel 裡被算兩次**。
+個股成交金額以 TWSE/TPEX 的 `trading_value` 或 FinMind 的 `Trading_money` 寫入 panel，單位為新台幣元。Yahoo 日線未提供此欄時保留同股票、同日已記錄的交易所金額。2026-12-02 盤點的 2,064 份台股日線 CSV 均無此欄；這段歷史的週成交金額榜以收盤價乘股數估算，畫面會標示。`Trading_Value` 是技術分析的估計值。
 
-這是**既有缺陷，不是市場判定改動造成的**（舊的 `stem.isdigit()` 同樣排除它們，
-`_tw_cache_stems` 明確略過屬行為不變）。但動手前必須知道有讀者：**直接刪檔會讓
-panel 少 368k 列**，改名成全數字 key 會和活著的兄弟檔對撞。
-`ticker_market.tw_core()` 本身不犯這個順序錯誤（有測試釘住）。
-
-驗證方式：`len(tw_price_csvs(data_cache))`、`ohlcv_tw.parquet` 裡結尾為 `O` 的
-ticker 數與列數、以及逐對比較 `*O` 與兄弟檔的列數。
+Value 指標、未來報酬及 SmartMoney 的價量正規化均記錄實際 OHLCV 輸入指紋。舊版快取或價格歷史經訂正時，須從排除別名與錯價後的 panel 重算。

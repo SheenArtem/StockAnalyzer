@@ -1,18 +1,19 @@
 """Quick rerun: walk-forward only, reusing the strategies_global simulation."""
 import sys
-sys.path.insert(0, r"c:\GIT\StockAnalyzer\tools")
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from vfg2ext_trailing_validation import (
     load_ohlcv_index, extract_paths, run_all_strategies,
     test_C_walk_forward, PICKS_PR, OUT_WF, HORIZON_DAYS
 )
-import pandas as pd
 
 # Patch module-global
 import vfg2ext_trailing_validation as mod
 
 ohlcv_idx = load_ohlcv_index()
-picks = pd.read_parquet(PICKS_PR).reset_index(drop=True)
+picks = mod.read_market_journal(PICKS_PR).reset_index(drop=True)
 print(f"[paths] extract {len(picks)} picks")
 paths, missing = extract_paths(picks, ohlcv_idx, horizon=max(HORIZON_DAYS, 60))
 print(f"  missing={missing}")

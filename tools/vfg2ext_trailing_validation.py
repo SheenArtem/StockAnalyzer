@@ -56,7 +56,9 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-ROOT = Path(r"c:\GIT\StockAnalyzer")
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from tools.quarterly_availability import read_market_journal
 PICKS_PR = ROOT / "data_cache" / "backtest" / "trade_journal_qm_tw_pure_right.parquet"
 PICKS_MIXED = ROOT / "data_cache" / "backtest" / "trade_journal_qm_tw.parquet"
 OHLCV_PATH = ROOT / "data_cache" / "backtest" / "ohlcv_tw.parquet"
@@ -559,7 +561,7 @@ def main():
 
     # --- Load picks ---
     print(f"\n[picks] pure_right: {PICKS_PR.name}")
-    picks = pd.read_parquet(PICKS_PR)
+    picks = read_market_journal(PICKS_PR)
     picks = picks.reset_index(drop=True)
     print(f"  {len(picks)} picks")
 
@@ -593,7 +595,7 @@ def main():
     # --- Test E: Unscreened cross-check ---
     print("\n[Test E] Unscreened cross-check (mixed journal)")
     try:
-        picks2 = pd.read_parquet(PICKS_MIXED).reset_index(drop=True)
+        picks2 = read_market_journal(PICKS_MIXED).reset_index(drop=True)
         print(f"  {len(picks2)} picks")
         paths2, _ = extract_paths(picks2, ohlcv_idx, horizon=max(HORIZON_DAYS, 60))
         strat2 = run_all_strategies(picks2, paths2)

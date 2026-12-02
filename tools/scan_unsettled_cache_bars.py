@@ -57,6 +57,7 @@ import argparse
 import datetime
 import glob
 import io
+import math
 import os
 import shutil
 import sys
@@ -97,22 +98,24 @@ def list_us_caches(include_stale: bool) -> list:
     """回 [(name, path, last_date)]，只取字母開頭（＝美股）。"""
     cut = datetime.date.today() - datetime.timedelta(days=RECENT_DAYS)
     out = []
+    total = 0
     for path in sorted(glob.glob(str(CACHE_DIR / '*_price.csv'))):
         name = os.path.basename(path).replace('_price.csv', '')
         if not name[:1].isalpha():
             continue
+        total += 1
         try:
             df = pd.read_csv(path, index_col=0)
             idx = pd.to_datetime(df.index, errors='coerce')
             idx = idx[idx.notna()]
             if len(idx) == 0:
-                continue
+                raise ValueError('no valid dates in cache')
             last = idx.max().date()
         except Exception as e:
-            print(f'  [read-err] {name}: {e}')
-            continue
+            raise ValueError(f'Cannot verify price cache {name}: {e}') from e
         if include_stale or last >= cut:
             out.append((name, path, last))
+    print(f'[scope] {len(out)}/{total} US caches selected; {total - len(out)} outside the freshness window')
     return out
 
 
@@ -128,6 +131,9 @@ def fetch_real(names: list, start: str) -> dict:
                               auto_adjust=False, timeout=90, group_by='ticker')
         except Exception as e:
             print(f'  [fetch-err] batch {i // BATCH + 1}: {e}')
+            continue
+        if not isinstance(raw.columns, pd.MultiIndex) and len(syms) > 1:
+            print(f'  [fetch-err] batch {i // BATCH + 1}: response has no ticker identities')
             continue
         for n, sym in zip(chunk, syms):
             try:
@@ -155,15 +161,39 @@ def find_bad_rows(cache_df: pd.DataFrame, real_df: pd.DataFrame) -> list:
             rv = float(real_df.loc[d, 'Volume'])
         except Exception:
             continue
-        if pd.isna(cc) or pd.isna(cv) or pd.isna(rc) or not rv or not cc:
+        if not all(map(math.isfinite, (cc, cv, rc, rv))) or rc <= 0 or cc <= 0:
             continue
-        if cv / rv < VOL_TOL or abs(cc - rc) / rc > CLOSE_TOL:
+        vol_ratio = cv / rv if rv > 0 else 1.0
+        settled = ta.is_bar_settled(d.date(), 'us')
+        if not settled or vol_ratio < VOL_TOL or abs(cc - rc) / rc > CLOSE_TOL:
             bad.append({
                 'date': d, 'cache_close': cc, 'real_close': rc,
-                'ratio': rc / cc, 'vol_ratio': cv / rv,
-                'settled': ta.is_bar_settled(d.date(), 'us'),
+                'ratio': rc / cc, 'vol_ratio': vol_ratio,
+                'settled': settled,
             })
     return bad
+
+
+def _covered_dates(frame):
+    prices = frame[['Close', 'Volume']].apply(pd.to_numeric, errors='coerce')
+    usable = prices['Close'].gt(0) & prices['Volume'].ge(0) & prices.lt(float('inf')).all(axis=1)
+    return pd.DatetimeIndex(pd.to_datetime(frame.index[usable], errors='coerce')).dropna().normalize().unique()
+
+
+def calendar_gaps(cached, reference, start):
+    """Compare settled sessions within the stock cache's claimed historical span."""
+    dates = pd.DatetimeIndex(pd.to_datetime(cached.index, errors='coerce')).dropna()
+    if dates.empty:
+        return [], [], 0
+    lower = max(pd.Timestamp(start), dates.min().normalize())
+    upper = dates.max().normalize()
+    def window(frame):
+        observed = _covered_dates(frame)
+        return {d for d in observed[(observed >= lower) & (observed <= upper)]
+                if ta.is_bar_settled(d.date(), 'us')}
+    disk = window(cached)
+    real = window(reference)
+    return sorted(real - disk), sorted(disk - real), len(disk & real)
 
 
 def classify(bad: list) -> str:
@@ -225,26 +255,45 @@ def main() -> int:
     args = ap.parse_args()
     fail_on = {s.strip() for s in args.fail_on.split(',') if s.strip()}
 
-    caches = list_us_caches(include_stale=args.all)
+    try:
+        caches = list_us_caches(include_stale=args.all)
+    except (OSError, ValueError) as exc:
+        print(f'[FAIL] {exc}')
+        return 2
     scope = 'all' if args.all else f'last {RECENT_DAYS}d'
     print(f'[scan_unsettled_cache_bars] US price caches: {len(caches)} ({scope})')
     if not caches:
-        print('[OK] 沒有符合條件的 cache')
-        return 0
+        print('[FAIL] 沒有符合條件的美股 cache，無法驗證')
+        return 2
 
     oldest = min(d for _n, _p, d in caches)
-    start = (oldest - datetime.timedelta(days=5)).strftime('%Y-%m-%d')
+    start = (oldest - datetime.timedelta(days=RECENT_DAYS)).strftime('%Y-%m-%d')
     real = fetch_real([n for n, _p, _d in caches], start)
     unverified = [n for n, _p, _d in caches if n not in real]
 
     found = {'unsettled': [], 'split': []}
+    gaps = {}
     n_over = n_drop = n_refetch = 0
+    total_compared = 0
 
     for name, path, _last in caches:
         if name not in real:
             continue
-        cache_df = pd.read_csv(path, index_col=0)
-        bad = find_bad_rows(cache_df, real[name])
+        try:
+            cache_df = pd.read_csv(path, index_col=0)
+            missing, extra, compared = calendar_gaps(cache_df, real[name], start)
+            bad = find_bad_rows(cache_df, real[name])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            unverified.append(name)
+            print(f'  [unverified] {name}: {exc}')
+            continue
+        total_compared += compared
+        if not compared:
+            unverified.append(name)
+        if missing or extra:
+            gaps[name] = (len(missing), len(extra))
+            print(f'  [calendar] {name} missing={len(missing)} extra={len(extra)} '
+                  f'first missing={missing[:1]} first extra={extra[:1]}')
         if not bad:
             continue
         kind = classify(bad)
@@ -255,12 +304,14 @@ def main() -> int:
               f'{worst["real_close"]:.4f} '
               f'({(1 / worst["ratio"] - 1) * 100:+.2f}%, vol {worst["vol_ratio"]:.2f}x)')
 
-        if not args.apply:
+        if not args.apply or name in gaps or not compared:
             continue
         if kind == 'split':
             # 分割股：部分覆寫會製造假跳空，只能整檔重抓
             print(f'      -> 整檔重抓（分割，禁止部分覆寫）')
-            ta.load_and_resample(name, force_update=True)
+            BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, BACKUP_DIR / os.path.basename(path))
+            ta.load_and_resample(cache_name_to_yf(name), force_update=True)
             n_refetch += 1
         else:
             o, d = apply_unsettled(path, cache_df, real[name], bad)
@@ -268,6 +319,8 @@ def main() -> int:
             n_drop += d
 
     print()
+    print(f'[coverage] {len(caches) - len(unverified)}/{len(caches)} caches with usable overlap, '
+          f'{total_compared} settled stock-dates compared')
     print(f'unsettled : {len(found["unsettled"])} 檔 / '
           f'{sum(n for _t, n, _w in found["unsettled"])} 列')
     print(f'split     : {len(found["split"])} 檔 / '
@@ -280,6 +333,12 @@ def main() -> int:
         print(f'已覆寫 {n_over} 列 / 已移除 {n_drop} 列 / 整檔重抓 {n_refetch} 檔')
         print(f'備份：{BACKUP_DIR}')
 
+    if unverified:
+        print(f'[FAIL] verification incomplete for {len(set(unverified))} price caches')
+        return 2
+    if gaps:
+        print(f'[FAIL] missing or unexpected settled session dates in {len(gaps)} price caches')
+        return 1
     hits = [k for k in ('unsettled', 'split') if found[k] and k in fail_on]
     if hits:
         print(f'\n[FAIL] 檢測 {",".join(hits)} 有發現')

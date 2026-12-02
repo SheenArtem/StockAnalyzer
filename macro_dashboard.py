@@ -1039,9 +1039,9 @@ def _render_valuation(val: dict):
     if buffett_rank is not None:
         c = _color_rank(buffett_rank, hi_is_bad=True)
         cols[2].markdown(
-            f'<div style="font-size:0.9rem">台股市值 rank (proxy)</div>'
+            f'<div style="font-size:0.9rem">加權指數十年百分位</div>'
             f'<div style="font-size:1.5rem;color:{c};font-weight:bold">{buffett_rank:.0f}</div>'
-            f'<div style="font-size:0.75rem;opacity:0.65">10yr 百分位（TWII 替代，缺 TW 市值資料）</div>',
+            f'<div style="font-size:0.75rem;opacity:0.65">近十年交易日的指數收盤位階</div>',
             unsafe_allow_html=True,
         )
 

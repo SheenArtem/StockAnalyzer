@@ -64,7 +64,9 @@ import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr
 
-ROOT = Path(r"c:\GIT\StockAnalyzer")
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from tools.quarterly_availability import read_market_journal
 # 2026-04-21: swapped from trade_journal_qm_tw_pure_right.parquet (5yr only) to
 # trade_journal_qm_tw.parquet (mixed 10.5yr) for the VF-G 10.5yr rerun. Cross-sectional
 # IC tests regime re-weighting on trend/body scores, which exist in both journals.
@@ -282,7 +284,7 @@ def walkforward(df: pd.DataFrame, train_w: int = 12, test_w: int = 4, stride: in
 
 def main():
     print(f"[VF-G3 Part 2] loading journal: {JOURNAL}")
-    df = pd.read_parquet(JOURNAL)
+    df = read_market_journal(JOURNAL)
     df = df.dropna(subset=['regime', 'f_score', 'body_score', 'trend_score'])
     print(f"  rows: {len(df)}  weeks: {df['week_end_date'].nunique()}  regimes: {df['regime'].value_counts().to_dict()}")
 
