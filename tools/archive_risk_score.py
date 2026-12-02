@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import logging
 import sys
-from datetime import date as ddate
 from pathlib import Path
 
 import numpy as np
@@ -35,62 +34,54 @@ PCR = REPO / "data" / "sentiment" / "pcr_history.parquet"
 FGI = REPO / "data" / "sentiment" / "fgi_history.parquet"
 
 
-def _today_signals() -> dict:
-    """組裝當日 6 訊號 dict for banner_risk_score.compute_risk_score."""
-    today = {}
-
-    # FGI score (read from archive parquet)
-    if FGI.exists():
-        try:
-            df = pd.read_parquet(FGI)
-            score = df['score'].dropna().iloc[-1]
-            today['fgi_score'] = float(score)
-        except Exception as e:
-            logger.warning("FGI from parquet failed: %s", e)
-
-    # PCR volume + OI (both columns in pcr_history)
-    if PCR.exists():
-        try:
-            df = pd.read_parquet(PCR)
-            if 'pc_ratio_volume' in df.columns:
-                today['pcr_volume'] = float(df['pc_ratio_volume'].dropna().iloc[-1])
-            if 'pc_ratio_oi' in df.columns:
-                today['pcr_oi'] = float(df['pc_ratio_oi'].dropna().iloc[-1])
-        except Exception as e:
-            logger.warning("PCR from parquet failed: %s", e)
-
-    # m1b_ratio (live compute — CBC + TWSE)
-    try:
-        from money_supply import compute_m1b_ratio
-        m1b = compute_m1b_ratio()
-        if m1b and m1b.get('ratio_pct') is not None:
-            today['m1b_ratio'] = float(m1b['ratio_pct'])
-    except Exception as e:
-        logger.warning("m1b_ratio failed: %s", e)
-
-    # rv10 / rv30 (yfinance ^TWII close)
-    try:
-        import yfinance as yf
-        df = yf.Ticker('^TWII').history(period='3mo')
-        if not df.empty and len(df) >= 30:
-            close = df['Close']
-            log_ret = np.log(close / close.shift(1))
-            today['rv10'] = float(log_ret.iloc[-10:].std() * np.sqrt(252))
-            today['rv30'] = float(log_ret.iloc[-30:].std() * np.sqrt(252))
-    except Exception as e:
-        logger.warning("rv compute failed: %s", e)
-
-    return today
+TAIEX = REPO / "data_cache" / "TAIEX_price.parquet"
+M1B = REPO / "data" / "sentiment" / "m1b_ratio_history.parquet"
 
 
-def _flatten_for_parquet(result: dict) -> dict:
+def _daily_signals() -> pd.DataFrame:
+    """Use only readings available for the same TAIEX session; rolling RV uses prior closes."""
+    fgi = pd.read_parquet(FGI, columns=["score"]).rename(columns={"score": "fgi_score"})
+    pcr = pd.read_parquet(PCR, columns=["pc_ratio_volume", "pc_ratio_oi"]).rename(
+        columns={"pc_ratio_volume": "pcr_volume", "pc_ratio_oi": "pcr_oi"})
+    taiex = pd.read_parquet(TAIEX, columns=["date", "close"]).set_index("date")
+    for data in (taiex, pcr, fgi):
+        data.index = pd.to_datetime(data.index).normalize()
+        if data.index.has_duplicates:
+            raise ValueError("Duplicate source sessions in risk-score inputs")
+    close = taiex["close"].sort_index()
+    returns = np.log(close.where(close > 0)).diff()
+    volatility = pd.DataFrame({f"rv{n}": returns.rolling(n).std() * np.sqrt(252) for n in (10, 30)})
+    signals = fgi.join(pcr, how="inner").join(volatility, how="inner").dropna().sort_index()
+    # M1B may be published later. It can only contribute after it was observable.
+    if M1B.exists() and not signals.empty:
+        archive = pd.read_parquet(M1B)
+        if "data_date" not in archive:
+            return signals  # Capture-only rows cannot date the M1B measurement.
+        capture = pd.to_datetime(archive.get("captured_at", archive["date"])).dt.normalize()
+        source = pd.to_datetime(archive["data_date"], errors="coerce").dt.normalize()
+        dated = source.notna() & capture.notna()
+        available = pd.concat([capture[dated], source[dated]], axis=1).max(axis=1)
+        readings = pd.DataFrame({"available": available, "source": source[dated], "captured": capture[dated],
+                                 "ratio": archive.loc[dated, "ratio_pct"]}).dropna()
+        readings = readings.sort_values(["available", "source", "captured"], kind="stable")
+        # An old release received later cannot supersede a more recent market observation.
+        readings = readings.loc[readings["source"].eq(readings["source"].cummax())]
+        if not readings.empty:
+            available_readings = readings.drop_duplicates("available", keep="last").set_index("available")
+            matched = available_readings.reindex(signals.index, method="ffill")
+            fresh = (signals.index - matched["source"]).le(pd.Timedelta(days=12))
+            signals["m1b_ratio"] = matched["ratio"].where(fresh)
+    return signals
+
+
+def _flatten_for_parquet(result: dict, market_date: pd.Timestamp) -> dict:
     """把 compute_risk_score 結果攤平給 parquet 存。
 
     breakdown / zone_stats 是 nested dict，attach JSON-stringified 給 backtest 用。
     """
     import json
     out = {
-        'date': pd.Timestamp(ddate.today()),
+        'data_date': market_date.date().isoformat(),
         'composite': result.get('composite'),
         'zone': result.get('zone'),
         'zone_color': result.get('zone_color'),
@@ -113,39 +104,37 @@ def _flatten_for_parquet(result: dict) -> dict:
 
 
 def main():
-    today = _today_signals()
-    logger.info("Today signals: %s", list(today.keys()))
-
-    if not today:
-        logger.error("ABORT: no signals collected")
-        return 1
-
     import banner_risk_score as brs
-    panel_hist = brs.get_panel_history()
-    result = brs.compute_risk_score(today, panel_history=panel_hist)
+    from tools.sentiment_history import save_observations
 
-    if result.get('composite') is None:
-        logger.error("ABORT: composite is None (signals: %s, weight_used: %s)",
-                     list(today.keys()), result.get('total_weight_used'))
+    signals = _daily_signals()
+    if signals.empty:
+        logger.error("No common dated FGI/PCR/TAIEX observations")
         return 1
-
-    row = _flatten_for_parquet(result)
-    new_df = pd.DataFrame([row])
-
-    # Append + dedupe by date
+    latest = signals.index[-1]
+    if (pd.Timestamp.now(tz="Asia/Taipei").tz_localize(None).normalize() - latest).days > 12:
+        logger.error("Common source session is stale: %s", latest.date())
+        return 1
+    start = latest - pd.Timedelta(days=7)
     if OUT.exists():
         old = pd.read_parquet(OUT)
-        old['date'] = pd.to_datetime(old['date'])
-        merged = pd.concat([old, new_df], ignore_index=True)
-        merged = merged.drop_duplicates('date', keep='last').sort_values('date').reset_index(drop=True)
-    else:
-        merged = new_df
-
-    OUT.parent.mkdir(parents=True, exist_ok=True)
-    merged.to_parquet(OUT, index=False)
-    logger.info("Saved -> %s (%d rows total)", OUT, len(merged))
-    logger.info("Today: composite=%.1f zone=%s",
-                result['composite'], result['zone'])
+        if "data_date" in old:
+            known = pd.to_datetime(old["data_date"], errors="coerce").max()
+            if pd.notna(known):
+                if latest < known:
+                    logger.error("Source regressed from %s to %s", known.date(), latest.date())
+                    return 1
+                start = known
+    history = brs.get_panel_history()
+    rows = []
+    for market_date, values in signals.loc[start:].iterrows():
+        result = brs.compute_risk_score(values.dropna().to_dict(), panel_history=history, as_of=market_date)
+        if result.get("composite") is None:
+            logger.error("Insufficient risk-score inputs for %s", market_date.date())
+            return 1
+        rows.append(_flatten_for_parquet(result, market_date))
+    save_observations(OUT, rows)
+    logger.info("Archived %d sessions through %s", len(rows), latest.date())
     return 0
 
 

@@ -31,6 +31,7 @@ import threading
 import time
 from datetime import datetime, date as ddate, time as dtime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -63,10 +64,8 @@ _TW_14_RETRY = 300                 # 5 分鐘
 _TW_1435_RETRY = 1800              # 30 分鐘 (parquet 是 archiver 寫的, 不必狂 retry)
 _TW_20_RETRY = 1800                # 30 分鐘
 
-# 美股盤中 TW 時區 (粗估 ET 夏令時 21:30 TW - 04:00 TW，冬令 22:30 - 05:00)
-# 為簡單起見採 22:30 - 04:00，實際會因 DST 略有 1 小時誤差，不影響 TTL 策略
-_US_OPEN_TW = dtime(22, 30)
-_US_CLOSE_TW = dtime(4, 0)
+_US_EASTERN = ZoneInfo('America/New_York')
+_TAIPEI = ZoneInfo('Asia/Taipei')
 
 _CNN_INTRADAY_TTL = 3600           # 1h
 _CNN_CLOSED_TTL = 4 * 3600         # 4h
@@ -131,32 +130,26 @@ def _next_tw_refresh_at(cutoff, now=None):
     return datetime.combine(next_day, cutoff)
 
 
-def _is_us_market_hours(now=None):
-    """
-    粗估美股開盤時段 (TW 22:30 ~ 04:00)。
-    DST 冬令時會晚 1 小時，這裡不嚴格區分，影響僅 TTL 粒度。
-    """
+def _new_york_time(now):
     now = now or _now_tw()
-    t = now.time()
-    # 晚盤：22:30 之後到午夜
-    if t >= _US_OPEN_TW:
-        return _is_tw_trading_day(now.date())
-    # 凌晨：0:00 ~ 04:00 → 視為「昨天」的美股盤中
-    if t <= _US_CLOSE_TW:
-        return _is_tw_trading_day(now.date() - timedelta(days=1))
-    return False
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=_TAIPEI)
+    return now.astimezone(_US_EASTERN)
+
+
+def _is_us_market_hours(now=None):
+    eastern = _new_york_time(now)
+    return eastern.weekday() < 5 and dtime(9, 30) <= eastern.time() < dtime(16)
 
 
 def _next_us_open_at(now=None):
-    """下一次美股開盤時間 (TW 22:30 on trading day)。"""
-    now = now or _now_tw()
-    today = now.date()
-    # 若今日是交易日且現在 < 22:30 → 今晚 22:30
-    if _is_tw_trading_day(today) and now.time() < _US_OPEN_TW:
-        return datetime.combine(today, _US_OPEN_TW)
-    # 否則找下一個交易日
-    next_day = _next_tw_trading_day_after(today)
-    return datetime.combine(next_day, _US_OPEN_TW)
+    eastern = _new_york_time(now)
+    session = eastern.date()
+    if eastern.time() >= dtime(9, 30):
+        session += timedelta(days=1)
+    while session.weekday() >= 5:
+        session += timedelta(days=1)
+    return datetime.combine(session, dtime(9, 30), _US_EASTERN).astimezone(_TAIPEI)
 
 
 # ============================================================
@@ -632,7 +625,7 @@ def _read_risk_score_parquet() -> dict | None:
 
     # date 還原（archiver 存 pd.Timestamp）
     data_date = None
-    raw_date = row.get('date')
+    raw_date = row.get('data_date')
     if raw_date is not None:
         try:
             data_date = pd.to_datetime(raw_date).date()

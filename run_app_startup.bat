@@ -49,12 +49,13 @@ call :log "App autostart: launching streamlit (headless, port 8501)"
 
 REM --server.headless true : do NOT auto-open a browser tab.
 REM --server.port 8501     : pin the port explicitly.
-streamlit run app.py --server.headless true --server.port 8501 >> app_startup.log 2>&1
+streamlit run app.py --server.address 127.0.0.1 --server.headless true --server.port 8501 >> app_startup.log 2>&1
 
 REM Only reached if the server process exits (crash / manual stop).
-call :log "streamlit process exited (code=%ERRORLEVEL%)"
+set "APP_EXIT=%ERRORLEVEL%"
+call :log "streamlit process exited (code=%APP_EXIT%)"
 
-exit /b %ERRORLEVEL%
+exit /b %APP_EXIT%
 
 REM ISO-8601 timestamped log line; %~1 = message (see AGENTS.md ASCII-only rule)
 :log

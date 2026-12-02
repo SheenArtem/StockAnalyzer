@@ -30,6 +30,8 @@ import pandas as pd
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
+from tools.sentiment_history import save_observations
+
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s')
 logger = logging.getLogger(__name__)
 
@@ -65,30 +67,18 @@ def main():
     if isinstance(data_date, ddate):
         data_date_str = data_date.isoformat()
     elif data_date is None:
-        data_date_str = ddate.today().isoformat()
+        logger.error('No source date for Taiwan FGI')
+        return 1
     else:
         data_date_str = str(data_date)
 
     row = {
-        'date': pd.Timestamp(ddate.today()),
         'data_date': data_date_str,
         'score': float(result['score']),
         'label': result.get('label', ''),
         'components_json': json.dumps(_to_jsonable(components), default=str),
     }
-    new_df = pd.DataFrame([row])
-
-    if OUT.exists():
-        old = pd.read_parquet(OUT)
-        old['date'] = pd.to_datetime(old['date'])
-        merged = pd.concat([old, new_df], ignore_index=True)
-        merged = merged.drop_duplicates('date', keep='last').sort_values('date').reset_index(drop=True)
-    else:
-        merged = new_df
-
-    OUT.parent.mkdir(parents=True, exist_ok=True)
-    merged.to_parquet(OUT, index=False)
-    logger.info("Saved -> %s (%d rows total)", OUT, len(merged))
+    save_observations(OUT, [row])
     logger.info("Today: score=%.1f label=%s data_date=%s",
                 row['score'], row['label'], data_date_str)
     return 0

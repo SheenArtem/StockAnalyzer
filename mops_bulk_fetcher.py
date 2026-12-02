@@ -19,13 +19,11 @@ from __future__ import annotations
 
 import io
 import logging
+import time
 from typing import Optional
 
 import pandas as pd
 import requests
-import urllib3
-
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 logger = logging.getLogger(__name__)
 
@@ -108,15 +106,25 @@ def fetch_bulk_monthly_revenue(timeout: int = 30,
     """
     parts = []
     for label, url in [('SII', URL_SII)] + ([('OTC', URL_OTC)] if include_otc else []):
-        try:
-            r = requests.get(url, headers=HEADERS, timeout=timeout, verify=False)
-            r.raise_for_status()
-            parsed = _parse_market_csv(r.content, label)
-            logger.info("MOPS bulk fetch %s: %d rows", label, len(parsed))
-            parts.append(parsed)
-        except Exception as e:
-            logger.warning("MOPS bulk fetch %s failed: %s", label, e)
-            continue
+        for attempt in range(3):
+            try:
+                response = requests.get(url, headers=HEADERS, timeout=timeout)
+                response.raise_for_status()
+                parsed = _parse_market_csv(response.content, label)
+                logger.info("MOPS bulk fetch %s: %d rows", label, len(parsed))
+                parts.append(parsed)
+                break
+            except requests.RequestException as exc:
+                status = exc.response.status_code if exc.response is not None else None
+                transient = status is None or status == 429 or status >= 500
+                if not transient or attempt == 2:
+                    logger.error("MOPS bulk fetch %s failed: %s", label, exc)
+                    break
+                logger.warning("Retrying MOPS %s after %s", label, type(exc).__name__)
+                time.sleep(2 ** attempt)
+            except (ValueError, KeyError, UnicodeError) as exc:
+                logger.error("MOPS bulk %s payload invalid: %s", label, exc)
+                break
 
     if not parts:
         return pd.DataFrame()

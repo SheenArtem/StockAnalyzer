@@ -252,3 +252,90 @@ def test_per_stock_empty_universe_still_exits_zero(monkeypatch, tmp_path):
     _per_stock_cli(monkeypatch, tmp_path, [])
 
     bulk.main()          # 正常返回即 exit 0
+
+
+def test_transient_failure_retries_only_the_affected_market(monkeypatch):
+    import requests
+
+    calls = []
+    sleeps = []
+    def get(url, **kwargs):
+        calls.append(url)
+        assert kwargs.get("verify", True)
+        if len(calls) == 1:
+            raise requests.ConnectionError("temporarily unavailable")
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b"csv"
+        return response
+
+    monkeypatch.setattr(mops_bulk_fetcher.requests, "get", get)
+    monkeypatch.setattr(mops_bulk_fetcher.time, "sleep", sleeps.append)
+    monkeypatch.setattr(mops_bulk_fetcher, "_parse_market_csv",
+                        lambda content, label: pd.DataFrame({"market": [label]}))
+    result = mops_bulk_fetcher.fetch_bulk_monthly_revenue()
+    assert result.market.tolist() == ["SII", "OTC"]
+    assert calls == [mops_bulk_fetcher.URL_SII, mops_bulk_fetcher.URL_SII, mops_bulk_fetcher.URL_OTC]
+    assert sleeps == [1]
+
+
+def test_later_bulk_release_cannot_fill_a_dated_recovery(monkeypatch):
+    frame = _bulk_frame(period=(2026, 11))
+    monkeypatch.setattr(mops_bulk_fetcher, "fetch_bulk_monthly_revenue", lambda **kw: frame)
+    monkeypatch.setattr(bulk, "_load_existing_revenue_aggregate", lambda: None)
+    monkeypatch.setattr(bulk, "merge_bulk_into_existing_cache",
+                        lambda *a, **kw: pytest.fail("unexpected write"))
+    assert bulk.run_bulk_update(target_period=202610) is False
+
+
+@pytest.fixture
+def recovery_paths(tmp_path, monkeypatch):
+    from tools import ensure_monthly_revenue as check
+
+    raw = tmp_path / "raw.parquet"
+    scores = tmp_path / "scores.parquet"
+    monkeypatch.setattr(check.revenue, "AGGREGATE_REVENUE_PATH", raw)
+    monkeypatch.setattr(check.scores, "OUT_PATH", scores)
+    monkeypatch.setattr(check.revenue, "MIN_BULK_LATEST_STOCKS", 2)
+    monkeypatch.setattr(check.revenue, "run_bulk_update", lambda **kw: pytest.fail("unexpected fetch"))
+    monkeypatch.setattr(check.scores, "main", lambda: pytest.fail("unexpected rescore"))
+    return check, raw, scores
+
+
+def test_monthly_recovery_checks_both_products_and_only_repairs_missing_scores(recovery_paths, monkeypatch):
+    from datetime import date
+
+    check, raw, scores = recovery_paths
+    _existing_frame(5, (2026, 10)).to_parquet(raw)
+    correct = pd.DataFrame({"stock_id": list("ABCDE"), "date": pd.Timestamp("2026-11-10")})
+    correct.to_parquet(scores)
+    assert check.ensure_current(date(2026, 12, 2)) == 0
+    wrong = correct.copy()
+    wrong["date"] = pd.Timestamp("2026-11-12")
+    wrong.to_parquet(scores)
+    assert check.ensure_current(date(2026, 12, 2), dry_run=True) == 1
+    monkeypatch.setattr(check.scores, "main", lambda: None)
+    assert check.ensure_current(date(2026, 12, 2)) == 1
+    monkeypatch.setattr(check.scores, "main", lambda: correct.to_parquet(scores))
+    assert check.ensure_current(date(2026, 12, 2)) == 0
+
+
+def test_monthly_recovery_rejects_partial_or_failed_releases(recovery_paths, monkeypatch):
+    from datetime import date
+
+    check, raw, scores = recovery_paths
+    older = _existing_frame(10, (2026, 9))
+    partial = _existing_frame(5, (2026, 10))
+    pd.concat([older, partial], ignore_index=True).to_parquet(raw)
+    attempts = []
+    def fetch(target_period):
+        attempts.append(target_period)
+        return False
+    monkeypatch.setattr(check.revenue, "run_bulk_update", fetch)
+    assert check.ensure_current(date(2026, 12, 2)) == 1
+    assert attempts == [202610]
+    monkeypatch.setattr(check.revenue, "run_bulk_update", lambda **kw: True)
+    assert check.ensure_current(date(2026, 12, 2)) == 1
+    pd.concat([older, partial, _existing_frame(10, (2026, 11))], ignore_index=True).to_parquet(raw)
+    monkeypatch.setattr(check.revenue, "run_bulk_update", lambda **kw: pytest.fail("historical gap"))
+    assert check.ensure_current(date(2026, 12, 2)) == 1

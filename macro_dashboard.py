@@ -198,10 +198,10 @@ def _compute_compass_verdict(banner_data: dict, sys_chip: dict, breadth: dict,
     chip_a = (sys_chip or {}).get('group_a', {})
     chip_b = (sys_chip or {}).get('group_b', {})
     flag_a, flag_b = _observed_chip_flag(chip_a), _observed_chip_flag(chip_b)
-    if flag_a == 'high':
-        signals.append(('high', f"外資撤退：{chip_a.get('reason', '訊號異常')}"))
-    if flag_b == 'high':
-        signals.append(('high', f"籌碼鬆動：{chip_b.get('reason', '訊號異常')}"))
+    if flag_a in ('high', 'mid'):
+        signals.append((flag_a, f"外資撤退：{chip_a.get('reason', '訊號異常')}"))
+    if flag_b in ('high', 'mid'):
+        signals.append((flag_b, f"籌碼鬆動：{chip_b.get('reason', '訊號異常')}"))
 
     # Macro 信用 / 殖利率曲線
     # 這些欄位與下方各面板採用同一筆觀測。
@@ -218,7 +218,7 @@ def _compute_compass_verdict(banner_data: dict, sys_chip: dict, breadth: dict,
         signals.append(('mid', f"McClellan {mcclellan:.0f} 嚴重轉弱"))
     buffett = (valuation or {}).get('buffett_rank_tw')
     if pd.notna(buffett) and buffett >= 90:
-        signals.append(('mid', f"巴菲特指標 P{buffett:.0f} 極高"))
+        signals.append(('mid', f"加權指數十年百分位 P{buffett:.0f} 偏高"))
 
     coverage = sum((pd.notna(composite) and zone in ('green', 'yellow', 'orange'),
                     ext_level in ('green', 'yellow', 'orange', 'red'),

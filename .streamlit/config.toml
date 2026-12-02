@@ -1,4 +1,5 @@
 [server]
+address = "127.0.0.1"
 # File watcher ON so editing .py auto-reloads imported modules (no full restart).
 # 2026-05-26 had this set to "none" to silence transformers' lazy-vision-processor
 # ModuleNotFoundError noise (torchvision not installed) when the watcher walked
