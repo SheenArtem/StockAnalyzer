@@ -468,7 +468,7 @@ class DividendAnalyzer:
         This avoids multiple yfinance downloads when computing fill_days
         for many ex-dates of the same stock.
         """
-        import yfinance as yf
+        from yf_safe import yf_history  # yf.download 不是 thread-safe，見 yf_safe.py
 
         today = datetime.date.today()
         min_date = None
@@ -495,7 +495,7 @@ class DividendAnalyzer:
 
         ticker_str = f"{stock_id}.TW"
         try:
-            df_price = yf.download(
+            df_price = yf_history(
                 ticker_str,
                 start=min_date.strftime('%Y-%m-%d'),
                 end=max_date.strftime('%Y-%m-%d'),
@@ -626,7 +626,7 @@ class DividendAnalyzer:
             fill_days is None if the stock never recovered within 60 trading
             days, or if ex_date is in the future, or on data error.
         """
-        import yfinance as yf
+        from yf_safe import yf_history  # yf.download 不是 thread-safe，見 yf_safe.py
 
         if not ex_date_str or total_dividend <= 0:
             return (None, 0.0)
@@ -654,7 +654,7 @@ class DividendAnalyzer:
             dl_end_date = min(today, ex_date + datetime.timedelta(days=120))
             dl_end = dl_end_date.strftime('%Y-%m-%d')
             try:
-                df_price = yf.download(
+                df_price = yf_history(
                     ticker_str, start=dl_start, end=dl_end,
                     progress=False, auto_adjust=True, timeout=30,
                 )
@@ -682,7 +682,7 @@ class DividendAnalyzer:
                 new_end = max(need_end, cached_end) + datetime.timedelta(days=5)
                 new_end = min(new_end, today)
                 try:
-                    df_price = yf.download(
+                    df_price = yf_history(
                         ticker_str,
                         start=new_start.strftime('%Y-%m-%d'),
                         end=new_end.strftime('%Y-%m-%d'),

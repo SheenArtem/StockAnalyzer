@@ -6,32 +6,12 @@
 import ast
 from pathlib import Path
 
+from streamlit.testing.v1 import AppTest
+
 import portfolio_store as ps
-import portfolio_view as pv
 
 
-class _FakeCol:
-    def __init__(self, metrics, captions):
-        self._metrics = metrics
-        self._captions = captions
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        return False
-
-    def markdown(self, text):
-        pass
-
-    def metric(self, label, value, delta=None, delta_color="normal"):
-        self._metrics.append((label, value, delta, delta_color))
-
-    def caption(self, text):
-        self._captions.append(text)
-
-
-def test_render_summary_shows_total_cost_next_to_market_value(monkeypatch):
+def test_render_summary_shows_total_cost_next_to_market_value():
     """總成本緊鄰總市值顯示，且金額等於未平倉 cost_basis 總和（含買進手續費）。"""
     txns = [
         dict(id='a', ticker='2330', market='tw', action='buy', date='2026-06-10',
@@ -40,22 +20,17 @@ def test_render_summary_shows_total_cost_next_to_market_value(monkeypatch):
              shares=2000, price=200.0, fee=570.0, tax=0.0, created_at='t2'),
     ]
     holdings = ps.derive_holdings(txns)
-    by_market, _ = ps.summarize(holdings, {'2330': 950.0, '2317': 210.0})
+    by_market, positions = ps.summarize(holdings, {'2330': 950.0, '2317': 210.0})
+    app = AppTest.from_string(
+        "import streamlit as st\nfrom portfolio_view import _render_summary\n"
+        "_render_summary(st.session_state['markets'], {'tw': 12000.0}, st.session_state['positions'], {})")
+    app.session_state['markets'] = by_market
+    app.session_state['positions'] = positions
+    app.run()
+    assert not app.exception
 
-    recorded_metrics = []
-    recorded_captions = []
-
-    def fake_columns(n):
-        count = n if isinstance(n, int) else len(n)
-        return [_FakeCol(recorded_metrics, recorded_captions) for _ in range(count)]
-
-    monkeypatch.setattr(pv.st, 'columns', fake_columns)
-
-    pv._render_summary(by_market, {'tw': 12_000.0})
-
-    labels = [m[0] for m in recorded_metrics]
-    values = dict((m[0], m[1]) for m in recorded_metrics)
-
+    labels = [metric.label for metric in app.metric]
+    values = {metric.label: metric.value for metric in app.metric}
     assert labels[:3] == ['總市值', '總成本', '未實現損益'], f'首列指標順序非預期：{labels}'
     assert labels[3:] == ['當日損益', '已實現損益'], f'次列指標順序非預期：{labels}'
     # 市值 = 1000*950 + 2000*210 = 1,370,000；成本 = 901,282 + 400,570 = 1,301,852；未實現 = +68,148

@@ -22,6 +22,7 @@ systemic chip / 估值 等資料源整合，給使用者一個「容易讀」的
 from __future__ import annotations
 
 import logging
+from html import escape
 import threading
 import time
 from datetime import datetime
@@ -31,6 +32,7 @@ import pandas as pd
 import streamlit as st
 
 from macro_field_glossary import FIELD_GLOSSARY
+from workspace_ui import MACRO_DRAFT_FIELDS, retain_fields, section_nav
 
 logger = logging.getLogger(__name__)
 
@@ -144,6 +146,14 @@ def _color_rank(rank: float | None, hi_is_bad: bool = True) -> str:
 #  Section 0：總風向卡片
 # ============================================================
 
+def _observed_chip_flag(group):
+    flag = group.get('flag')
+    if flag in ('high', 'mid', 'low') and any(
+            pd.notna(v) for k, v in group.items() if k not in ('flag', 'reason')):
+        return flag
+    return None
+
+
 def _compute_compass_verdict(banner_data: dict, sys_chip: dict, breadth: dict,
                              macro: dict, valuation: dict) -> dict:
     """
@@ -166,7 +176,7 @@ def _compute_compass_verdict(banner_data: dict, sys_chip: dict, breadth: dict,
     signals = []
 
     # Banner 綜合風險
-    if composite is not None:
+    if pd.notna(composite) and zone in ('green', 'yellow', 'orange'):
         if zone == 'orange':
             signals.append(('high', f'綜合風險 {composite:.0f} (橘燈)'))
         elif zone == 'yellow':
@@ -187,34 +197,41 @@ def _compute_compass_verdict(banner_data: dict, sys_chip: dict, breadth: dict,
     # Systemic chip A/B (外資撤退/籌碼鬆動)
     chip_a = (sys_chip or {}).get('group_a', {})
     chip_b = (sys_chip or {}).get('group_b', {})
-    if chip_a.get('flag') == 'high':
+    flag_a, flag_b = _observed_chip_flag(chip_a), _observed_chip_flag(chip_b)
+    if flag_a == 'high':
         signals.append(('high', f"外資撤退：{chip_a.get('reason', '訊號異常')}"))
-    if chip_b.get('flag') == 'high':
+    if flag_b == 'high':
         signals.append(('high', f"籌碼鬆動：{chip_b.get('reason', '訊號異常')}"))
 
     # Macro 信用 / 殖利率曲線
-    cred = (macro or {}).get('credit', {})
-    if cred.get('hy_oas_rank', 0) >= 85:
-        signals.append(('high', f"HY OAS 高位 (rank {cred.get('hy_oas_rank', 0):.0f})"))
-    yc = (macro or {}).get('yield_curve', {})
-    if yc.get('inverted'):
+    # 這些欄位與下方各面板採用同一筆觀測。
+    macro = macro or {}
+    hy_rank = macro.get('hy_oas_rank')
+    spread = macro.get('yield_curve_10y_2y')
+    if pd.notna(hy_rank) and hy_rank >= 85:
+        signals.append(('high', f"HY OAS 高位 (rank {hy_rank:.0f})"))
+    if pd.notna(spread) and spread < 0:
         signals.append(('mid', '殖利率曲線倒掛 (1-2yr lead)'))
 
-    # Breadth
-    br = breadth or {}
-    if br.get('mcclellan', 0) is not None and br.get('mcclellan', 0) < -100:
-        signals.append(('mid', f"McClellan {br.get('mcclellan'):.0f} 嚴重轉弱"))
+    mcclellan = (breadth or {}).get('mcclellan')
+    if pd.notna(mcclellan) and mcclellan < -100:
+        signals.append(('mid', f"McClellan {mcclellan:.0f} 嚴重轉弱"))
+    buffett = (valuation or {}).get('buffett_rank_tw')
+    if pd.notna(buffett) and buffett >= 90:
+        signals.append(('mid', f"巴菲特指標 P{buffett:.0f} 極高"))
 
-    # 估值
-    val = valuation or {}
-    if val.get('buffett_rank', 0) >= 90:
-        signals.append(('mid', f"巴菲特指標 P{val.get('buffett_rank'):.0f} 極高"))
+    coverage = sum((pd.notna(composite) and zone in ('green', 'yellow', 'orange'),
+                    ext_level in ('green', 'yellow', 'orange', 'red'),
+                    flag_a is not None, flag_b is not None,
+                    pd.notna(hy_rank), pd.notna(spread), pd.notna(mcclellan), pd.notna(buffett)))
 
     # 5 階燈號決策
     n_high = sum(1 for s, _ in signals if s == 'high')
     n_mid = sum(1 for s, _ in signals if s == 'mid')
 
-    if n_high >= 3:
+    if not coverage:
+        level, color, emoji, verdict = 'unknown', '#8C9CA5', '⚪', '尚無可判讀的風險指標。'
+    elif n_high >= 3:
         level, color, emoji, verdict = 'red', '#CC0000', '🔴', '危機 — 多重高風險訊號齊發，建議大幅降部位'
     elif n_high >= 2:
         level, color, emoji, verdict = 'orange', '#FF6600', '🟠', '嚴重 — 多訊號警示，主動降部位 + 提高避險'
@@ -223,7 +240,7 @@ def _compute_compass_verdict(banner_data: dict, sys_chip: dict, breadth: dict,
     elif n_mid >= 1:
         level, color, emoji, verdict = 'blue', '#3388FF', '🔵', '留意 — 個別次要訊號偏負，維持中性部位'
     else:
-        level, color, emoji, verdict = 'green', '#00AA44', '🟢', '安全 — 多數指標正常，可維持部位'
+        level, color, emoji, verdict = 'green', '#00AA44', '🟢', '已取得的資料未達總風向警戒門檻。'
 
     # top 3 訊號（high 優先）
     top = sorted(signals, key=lambda x: 0 if x[0] == 'high' else 1 if x[0] == 'mid' else 2)[:3]
@@ -232,7 +249,7 @@ def _compute_compass_verdict(banner_data: dict, sys_chip: dict, breadth: dict,
     return {
         'level': level, 'color': color, 'emoji': emoji, 'verdict': verdict,
         'top_signals': top_signals,
-        'n_high': n_high, 'n_mid': n_mid,
+        'n_high': n_high, 'n_mid': n_mid, 'coverage': coverage,
     }
 
 
@@ -246,40 +263,16 @@ def _render_compass_card(compass: dict):
 
     label_zh = {
         'red': '危機', 'orange': '嚴重', 'yellow': '警戒',
-        'blue': '留意', 'green': '安全', 'unknown': '資料不足',
-    }.get(level, '未知')
+        'blue': '留意', 'green': '未達警戒', 'unknown': '資料不足',
+    }
 
-    bullets_html = ''.join(
-        f'<li style="font-size:0.9rem;margin-bottom:2px">{s}</li>' for s in top
-    ) if top else '<li style="opacity:0.6">無顯著訊號</li>'
-
-    # 顏色策略：標題用 zone color (紅/黃/綠語意必要)；body 文字不寫死顏色，
-    # 讓 Streamlit theme 自動適配 (light/dark mode)；muted 用 opacity。
-    st.markdown(
-        f'''
-        <div style="border:2px solid {color};border-radius:12px;padding:16px;
-                    background:linear-gradient(135deg, {color}11, {color}22);
-                    margin-bottom:16px">
-          <div style="display:flex;justify-content:space-between;align-items:center">
-            <div style="font-size:1.6rem;font-weight:bold;color:{color}">
-              {emoji} 總風向：{label_zh}
-            </div>
-            <div style="font-size:0.85rem;opacity:0.65">
-              SOP-14 informational tier；非 portfolio rebalance gate
-            </div>
-          </div>
-          <div style="font-size:1.05rem;margin-top:6px">
-            {verdict}
-          </div>
-          <div style="margin-top:8px">
-            <div style="font-size:0.85rem;opacity:0.65;margin-bottom:4px">主導訊號</div>
-            <ul style="margin:0;padding-left:20px">
-              {bullets_html}
-            </ul>
-          </div>
-        </div>
-        ''',
-        unsafe_allow_html=True,
+    signals = ''.join(f'<li>{escape(signal)}</li>' for signal in top)
+    items = f'<ul>{signals}</ul>' if signals else ''
+    st.html(
+        f'<section class="sp-compass" style="--sp-risk:{color}">'
+        f'<div class="sp-compass-head"><h2>{emoji} 總風向 · {label_zh.get(level, "未知")}</h2>'
+        f'<span>可判讀 {compass["coverage"]} / 8 項指標</span></div>'
+        f'<p>{escape(verdict)}</p>{items}</section>'
     )
 
 
@@ -308,7 +301,8 @@ def _load_systemic_chip() -> dict:
             'foreign_holding_chg_4w_pp': last.get('foreign_holding_chg_4w'),
             'sbl_change_4w_pct': last.get('sbl_change_4w_pct'),
             'foreign_fut_net_chg_4w': last.get('foreign_fut_net_chg_4w'),
-            'flag': last.get('group_a_flag', 'low'),
+            'foreign_net_oi_pctile': last.get('foreign_net_oi_pctile'),
+            'flag': last.get('group_a_flag'),
             'reason': last.get('group_a_reason', ''),
         },
         'group_b': {  # 籌碼鬆動
@@ -317,7 +311,7 @@ def _load_systemic_chip() -> dict:
             'margin_mktcap_z_252d': last.get('margin_mktcap_z_252d'),
             'margin_ratio_z_252d': last.get('margin_ratio_z_252d'),
             'short_to_long_ratio': last.get('short_to_long_ratio'),
-            'flag': last.get('group_b_flag', 'low'),
+            'flag': last.get('group_b_flag'),
             'reason': last.get('group_b_reason', ''),
         },
         'group_c': {  # 投信動能
@@ -363,7 +357,7 @@ def _render_systemic_chip(sys_chip: dict):
 
     for col, (key, name, _) in zip(cols, groups):
         g = sys_chip.get(key, {})
-        flag = g.get('flag', 'low')
+        flag = _observed_chip_flag(g) or '資料不足'
         c = flag_color.get(flag, '#888')
         e = flag_emoji.get(flag, '⚪')
         col.markdown(
@@ -1076,6 +1070,21 @@ def _render_valuation(val: dict):
 #  主入口
 # ============================================================
 
+@st.fragment(run_every=2)
+def _macro_report_progress():
+    job = st.session_state.get('macro_report_job')
+    if not job or job.get('status') != 'running':
+        st.rerun()
+    elapsed = int(time.time() - job['start_time'])
+    st.info(f"總經研究報告正在背景產生，已過 {elapsed // 60} 分 {elapsed % 60} 秒。")
+    with _macro_report_job_lock:
+        messages = list(job.get('progress', []))
+    if messages:
+        with st.expander("進度", expanded=True):
+            for message in messages:
+                st.write(f"• {message}")
+
+
 def _render_ai_report_section():
     """AI 風向研究報告 -- 🤖 自動產生 (本地 Opus 生 HTML) + 📋 匯出提示詞 (貼 claude.ai) 雙工作流 + 貼回存檔。
 
@@ -1118,18 +1127,10 @@ def _render_ai_report_section():
     gen_auto = st.button("🤖 自動產生報告", type="primary", disabled=_is_running,
                          help="本地 Claude Opus 直接生成 HTML 報告（1-5 分鐘），完成自動存報告庫")
 
-    # 執行中 banner + 自動刷新（背景 thread 跑，不卡 UI）
     if _is_running:
-        _el = int(time.time() - _job['start_time'])
-        st.warning(f"⏳ 正在生成總經風向報告...（已過 {_el // 60} 分 {_el % 60} 秒）")
-        st.info("💡 可安心切到其他頁面，生成會在背景繼續進行，回此頁看進度。")
-        with st.expander("進度", expanded=True):
-            with _macro_report_job_lock:
-                _snap = list(_job.get('progress', []))
-            for _m in _snap:
-                st.write(f"• {_m}")
-        time.sleep(2)
-        st.rerun()
+        retain_fields(('macro_paste_html',))
+        _macro_report_progress()
+        return
 
     if gen_auto:
         _focus = (_macro_user_focus or '').strip() or None
@@ -1229,74 +1230,51 @@ def _render_ai_report_section():
                                       height=900, scrolling=True)
 
 
-def render_macro_dashboard():
-    """總經大盤風向 tab 主入口。"""
-    st.markdown("# 🧭 總經大盤風向 (Macro Compass)")
-    st.caption("整合 籌碼 / 廣度 / 情緒 / 流動性 / 信用景氣 / 估值 — informational tier (SOP-14)")
-
-    # AI 風向研究報告（置頂，最先呈現）
-    _render_ai_report_section()
-
-    # 載入所有資料
+def _dashboard_banner_data():
     try:
         from market_banner import _get_banner_data
-        banner_data = _get_banner_data()
+        return _get_banner_data()
     except Exception as e:
         logger.warning("get_banner_data failed: %s", e)
-        banner_data = {}
+        return {}
 
-    sys_chip = _load_systemic_chip()
-    breadth = _load_breadth()
-    macro = _load_macro()
-    valuation = _load_valuation()
 
-    # 總風向
-    compass = _compute_compass_verdict(banner_data, sys_chip, breadth, macro, valuation)
-    _render_compass_card(compass)
-    st.markdown("---")
+def render_macro_dashboard():
+    """按閱讀主題載入面板，研究報告仍由使用者手動啟動。"""
+    st.title("總經大盤風向")
+    section = section_nav("總經檢視", ["市場風向", "情緒與估值", "籌碼與廣度", "資金與景氣", "研究報告"],
+                          key="macro_section")
+    if section == "研究報告":
+        _render_ai_report_section()
+        return
 
-    # 情緒與波動（緊接總風向下方）
-    _render_sentiment_section()
-    st.markdown("---")
+    retain_fields(MACRO_DRAFT_FIELDS)
 
-    # 估值（接情緒與波動下方）
-    _render_valuation(valuation)
-    st.markdown("---")
-
-    # 機構撤退
-    _render_systemic_chip(sys_chip)
-    st.markdown("---")
-
-    # 市場廣度
-    _render_breadth(breadth)
-    st.markdown("---")
-
-    # 領頭羊 / 跨市場領先（SOX / Nasdaq / TSM ADR / 台指期(全)夜盤）
-    _render_leadership()
-    st.markdown("---")
-
-    # 流動性與資金
-    _render_liquidity(macro, banner_data)
-    st.markdown("---")
-
-    # 信用與景氣
-    _render_credit_cycle(macro)
-    st.markdown("---")
-
-    # Slow Track 60d composite (Banner v4，IC-validated)：移至最下方
-    try:
-        from banner_risk_score_v4_slow import compute_slow_track_score, render as render_slow
-        st.markdown("### 🐢 Slow Track Composite (60d 區間警示, IC-validated)")
-        slow_score = compute_slow_track_score()
-        render_slow(slow_score)
-    except Exception as e:
-        logger.warning("Slow track render failed: %s", e)
-
-    # footer
-    st.markdown("---")
-    st.caption(
-        "資料來源：FRED (HY OAS / Yield Curve / DXY / VIX / Fed BS)、"
-        "主計處 (TW LEI / 出口訂單)、TWSE (廣度 / PE / 巴菲特)、"
-        "FinMind (籌碼)、TDCC (集保)、TAIFEX (期權)。"
-        f"渲染時間：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
-    )
+    if section == "市場風向":
+        banner = _dashboard_banner_data()
+        chip, breadth = _load_systemic_chip(), _load_breadth()
+        macro, valuation = _load_macro(), _load_valuation()
+        _render_compass_card(_compute_compass_verdict(banner, chip, breadth, macro, valuation))
+        dates = [f'{name} {_fmt_date(value)}' for name, value in (
+            ('籌碼', chip.get('as_of')), ('廣度', breadth.get('as_of')),
+            ('總經', macro.get('as_of')), ('估值', valuation.get('date'))) if pd.notna(value)]
+        if dates:
+            st.caption('資料日期　' + ' · '.join(dates))
+        _render_leadership()
+    elif section == "情緒與估值":
+        _render_sentiment_section()
+        _render_valuation(_load_valuation())
+        try:
+            from banner_risk_score_v4_slow import compute_slow_track_score, render as render_slow
+            st.subheader("60 日區間警示")
+            render_slow(compute_slow_track_score())
+        except Exception as e:
+            logger.warning("Slow track render failed: %s", e)
+    elif section == "籌碼與廣度":
+        _render_systemic_chip(_load_systemic_chip())
+        _render_breadth(_load_breadth())
+    else:
+        macro = _load_macro()
+        _render_liquidity(macro, _dashboard_banner_data())
+        _render_credit_cycle(macro)
+    st.caption("資料來源包括 FRED、主計處、TWSE、FinMind、TDCC 與 TAIFEX。")

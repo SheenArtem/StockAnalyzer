@@ -1,7 +1,7 @@
-"""publish_reports.py -- 把報告庫的 HTML 同步發佈到 sa-reports (GitHub Pages)。
+"""publish_reports.py -- 把報告庫同步發佈到 sa-reports (GitHub Pages)。
 
 把 data/ai_reports + data/macro_reports 的 *.html 複製到 sa-reports repo 的
-ai/ 與 macro/ 子資料夾，重生封面頁 index.html，commit 後 push。
+ai/ 與 macro/ 子資料夾，另同步 CTA 目錄收錄的網頁與 PDF，重生封面頁後發佈。
 認證走 git credential manager (使用者已快取的 GitHub 帳號)，不需要 token。
 
 用法:
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import json
 import re
 import shutil
 import subprocess
@@ -24,6 +25,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 DATA = REPO / "data"
+CTA_DIR = REPO / "reports"
 
 # 發佈目標 repo (sa-reports)。預設為 StockAnalyzer 的同層目錄。
 DEFAULT_PUBLISH_REPO = REPO.parent / "sa-reports"
@@ -38,6 +40,29 @@ SOURCES = {
 
 # index 封面頁分類標題
 CATEGORY_TITLES = {"ai": "個股 AI 報告", "macro": "總經 Macro Compass"}
+
+
+def load_cta_index() -> list[dict]:
+    """本機報告庫與公開網站共用的 CTA 清單。"""
+    records = json.loads((CTA_DIR / "cta_index.json").read_text(encoding="utf-8"))
+    for record in records:
+        if not re.fullmatch(r"[\w-]+", record["report_id"]):
+            raise ValueError(f"CTA 報告檔名無效：{record['report_id']!r}")
+    return sorted(records, key=lambda r: (r["date"], r["time"]), reverse=True)
+
+
+def sync_cta_reports(publish_repo: Path) -> int:
+    """只同步清單列出的報告，各有可直接閱讀的網頁與原始 PDF。"""
+    files = [CTA_DIR / f"{r['report_id']}.{ext}"
+             for r in load_cta_index() for ext in ("html", "pdf")]
+    for source in files:
+        if not source.is_file():
+            raise FileNotFoundError(f"找不到 CTA 報告：{source}")
+    dest = publish_repo / "cta"
+    dest.mkdir(parents=True, exist_ok=True)
+    for source in files:
+        shutil.copy2(source, dest / source.name)
+    return len(files)
 
 
 # ---------------------------------------------------------------------------
@@ -109,7 +134,19 @@ def build_index(publish_repo: Path) -> str:
             h2 = f'<h2>{html.escape(CATEGORY_TITLES[cat])}</h2>'
         cols.append((cat, h2, cards))
 
+    cta_cards = [
+        _card(f"cta/{r['report_id']}.html", r["title"], f"{r['date']} {r['time'][:5]} · 網頁／PDF")
+        for r in load_cta_index()
+        if (publish_repo / "cta" / f"{r['report_id']}.html").is_file()
+        and (publish_repo / "cta" / f"{r['report_id']}.pdf").is_file()
+    ]
+    cta_section = ""
+    if cta_cards:
+        cta_section = ('<section class="cta"><h2>CTA 投資報告</h2><div class="grid">'
+                       + "\n".join(cta_cards) + '</div></section>')
     meta = " · ".join(f"{CATEGORY_TITLES[c]} {counts.get(c, 0)} 份" for c in SOURCES)
+    if cta_cards:
+        meta = f"CTA 投資報告 {len(cta_cards)} 份 · {meta}"
     cols_html = "\n".join(
         f'<section class="col col-{cat}">\n{h2}\n<div class="grid">\n{cards}\n</div>\n</section>'
         for cat, h2, cards in cols
@@ -135,9 +172,11 @@ h2 .latest:hover{{background:#388bfd}}
 .card:hover{{border-color:#388bfd;background:#1c2230}}
 .card .t{{font-weight:600;font-size:16px}}
 .card .s{{color:#8b949e;font-size:12px;margin-top:4px}}
+.cta{{margin-bottom:28px}}.cta .grid{{grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr))}}
 </style></head><body>
 <h1>StockAnalyzer Reports</h1>
 <div class="meta">{html.escape(meta)}</div>
+{cta_section}
 <div class="cols">
 {cols_html}
 </div>
@@ -163,8 +202,8 @@ def ensure_repo(publish_repo: Path) -> None:
 
 
 def sync_files(publish_repo: Path) -> int:
-    """複製各來源 *.html 到 publish_repo/<cat>/。回傳複製檔數。"""
-    n = 0
+    """複製各報告來源到各自的公開目錄，回傳複製檔數。"""
+    n = sync_cta_reports(publish_repo)
     for cat, src in SOURCES.items():
         if not src.is_dir():
             print(f"[skip] 來源不存在: {src}")
@@ -194,12 +233,12 @@ def publish(repo: Path = DEFAULT_PUBLISH_REPO, dry_run: bool = False) -> dict:
         (publish_repo / "index.html").write_text(build_index(publish_repo), encoding="utf-8")
 
         if dry_run:
-            return {"ok": True, "message": f"[dry-run] 複製 {copied} 份 HTML + 重生 index，未 push。",
+            return {"ok": True, "message": f"[dry-run] 複製 {copied} 個報告檔 + 重生 index，未 push。",
                     "url": PAGES_URL, "copied": copied, "pushed": False}
 
         status = _run_git(["status", "--porcelain"], publish_repo)
         if not status.stdout.strip():
-            return {"ok": True, "message": f"無變更（{copied} 份已是最新），跳過 push。",
+            return {"ok": True, "message": f"{copied} 個報告檔皆已是最新版本。",
                     "url": PAGES_URL, "copied": copied, "pushed": False}
 
         _run_git(["add", "-A"], publish_repo)
@@ -215,7 +254,7 @@ def publish(repo: Path = DEFAULT_PUBLISH_REPO, dry_run: bool = False) -> dict:
             return {"ok": False, "message": f"push 失敗 (檢查 git 認證): {push.stderr.strip()}",
                     "url": PAGES_URL, "copied": copied, "pushed": False}
 
-        return {"ok": True, "message": f"已發佈 {copied} 份報告，Pages 約 30-60 秒後更新。",
+        return {"ok": True, "message": f"已同步 {copied} 個報告檔，Pages 約 30-60 秒後更新。",
                 "url": PAGES_URL, "copied": copied, "pushed": True}
     except Exception as e:  # clone 失敗等
         return {"ok": False, "message": f"發佈失敗: {e}",
@@ -223,7 +262,7 @@ def publish(repo: Path = DEFAULT_PUBLISH_REPO, dry_run: bool = False) -> dict:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="發佈報告 HTML 到 sa-reports (GitHub Pages)")
+    ap = argparse.ArgumentParser(description="發佈報告網頁與已收錄的 PDF 到 sa-reports (GitHub Pages)")
     ap.add_argument("--repo", type=Path, default=DEFAULT_PUBLISH_REPO,
                     help=f"sa-reports repo 路徑 (預設 {DEFAULT_PUBLISH_REPO})")
     ap.add_argument("--dry-run", action="store_true",

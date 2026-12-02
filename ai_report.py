@@ -3,28 +3,16 @@ AI 研究報告模組 — Phase 1
 收集個股所有數據，組裝 prompt，呼叫 Claude CLI 生成研究報告。
 """
 import subprocess
-import shutil
 import json
 import logging
 import os
 import re
 
-
-def _find_claude_cli():
-    """Resolve claude CLI absolute path.
-
-    Windows subprocess.run with list args doesn't honor PATHEXT lookup for .cmd
-    scripts. Use shutil.which which handles PATHEXT properly. Returns full path
-    (e.g. ...\\npm\\claude.cmd) or 'claude' as fallback.
-    """
-    resolved = shutil.which("claude")
-    return resolved or "claude"
-
-
-_CLAUDE_CLI = _find_claude_cli()
 import numpy as np
 import pandas as pd
 
+# Claude CLI 定位 + 網頁端模型 / effort（最新 Opus + max）統一由 claude_cli 定義。
+from claude_cli import WEB_EFFORT, WEB_MODEL, run_claude
 # ⚠️ 市場判定一律走 ticker_market（唯一權威）。本檔曾有 20 處
 # `is_us = ticker and not ticker.replace('.TW','').isdigit()`，害台股主動型 ETF
 # （`00981A` 的 isdigit() 是 False）被當美股，整份報告的台股專屬區塊
@@ -1918,8 +1906,8 @@ def generate_report(ticker, report, chip_data, us_chip_data, fund_data, df_day,
     """
     呼叫 Claude CLI 生成 AI 研究報告（含 WebSearch 能力）。
 
-    LLM 規範 (2026-05-01)：
-    - 強制 Opus model + `--allowedTools "*"` 允許所有工具
+    LLM 規範 (docs/agent/llm-usage.md)：
+    - 最新 Opus + effort max (claude_cli.WEB_MODEL / WEB_EFFORT) + `--allowedTools "*"` 允許所有工具
     - timeout 預設 2 小時 (7200s, 2026-06-16 由 600s 放寬)，可由 caller 覆寫
 
     Args:
@@ -1933,18 +1921,8 @@ def generate_report(ticker, report, chip_data, us_chip_data, fund_data, df_day,
     logger.info("AI Report prompt assembled for %s (%d chars)", ticker, len(prompt))
 
     try:
-        result = subprocess.run(
-            [_CLAUDE_CLI, "-p",
-             "--model", "claude-opus-4-8[1m]",  # 2026-06-16: Opus 4.8 1M context 版本
-             "--effort", "max",  # 2026-06-16: AI 報告全自動拉到 max (原 xhigh)
-             "--allowedTools", "*",
-             "--output-format", "text"],
-            input=prompt,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            encoding='utf-8',
-        )
+        result = run_claude(prompt, model=WEB_MODEL, effort=WEB_EFFORT,
+                            allowed_tools="*", timeout=timeout)
 
         if result.returncode != 0:
             err = result.stderr.strip() if result.stderr else "Unknown error"
@@ -1960,9 +1938,9 @@ def generate_report(ticker, report, chip_data, us_chip_data, fund_data, df_day,
     except subprocess.TimeoutExpired:
         logger.error("Claude CLI timeout after %ds", timeout)
         return False, f"Claude CLI 逾時 ({timeout} 秒)，請稍後重試"
-    except FileNotFoundError:
-        logger.error("Claude CLI not found")
-        return False, "找不到 claude 指令。請確認已安裝 Claude Code CLI 並在 PATH 中。"
+    except FileNotFoundError as e:
+        logger.error("Claude CLI not found: %s", e)
+        return False, f"找不到 Claude CLI：{e}"
     except Exception as e:
         logger.error("AI Report generation failed: %s", e, exc_info=True)
         return False, f"生成失敗: {e}"
@@ -2228,7 +2206,8 @@ def generate_report_html(ticker, report, chip_data, us_chip_data, fund_data, df_
     """
     生成 HTML 互動儀表板報告。
 
-    LLM 規範 (2026-05-01)：強制 Opus model + `--allowedTools "*"`，timeout 2 小時 (2026-06-16 由 10 min 放寬)。
+    LLM 規範 (docs/agent/llm-usage.md)：最新 Opus + effort max (claude_cli.WEB_MODEL / WEB_EFFORT)
+    + `--allowedTools "*"`，timeout 2 小時 (2026-06-16 由 10 min 放寬)。
 
     web_research: optional str — 多代理 fan-out 研究底稿 (注入 [WEB_RESEARCH])。
     user_focus: optional str — 使用者補充關注 / 提問 (注入 [USER_FOCUS])。
@@ -2241,18 +2220,8 @@ def generate_report_html(ticker, report, chip_data, us_chip_data, fund_data, df_
     logger.info("Dashboard prompt assembled for %s (%d chars)", ticker, len(prompt))
 
     try:
-        result = subprocess.run(
-            [_CLAUDE_CLI, "-p",
-             "--model", "claude-opus-4-8[1m]",  # 2026-06-16: Opus 4.8 1M context 版本
-             "--effort", "max",  # 2026-06-16: AI 報告全自動拉到 max (原 xhigh)
-             "--allowedTools", "*",
-             "--output-format", "text"],
-            input=prompt,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            encoding='utf-8',
-        )
+        result = run_claude(prompt, model=WEB_MODEL, effort=WEB_EFFORT,
+                            allowed_tools="*", timeout=timeout)
 
         if result.returncode != 0:
             err = result.stderr.strip() if result.stderr else "Unknown error"
@@ -2267,8 +2236,9 @@ def generate_report_html(ticker, report, chip_data, us_chip_data, fund_data, df_
 
     except subprocess.TimeoutExpired:
         return False, f"Claude CLI 逾時 ({timeout} 秒)", None
-    except FileNotFoundError:
-        return False, "找不到 claude 指令。請確認已安裝 Claude Code CLI", None
+    except FileNotFoundError as e:
+        logger.error("Claude CLI not found: %s", e)
+        return False, f"找不到 Claude CLI：{e}", None
     except Exception as e:
         logger.error("HTML report generation failed: %s", e, exc_info=True)
         return False, f"生成失敗: {e}", None

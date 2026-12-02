@@ -1,22 +1,21 @@
-import streamlit as st
-import pandas as pd
-import numpy as np
-import yfinance as yf
 import logging
-import threading
-import time
-from technical_analysis import plot_dual_timeframe, load_and_resample, calculate_all_indicators, plot_interactive_chart
-from fundamental_analysis import get_fundamentals, get_revenue_history, get_per_history, get_financial_statements
-from ui_helpers import (
-    get_chip_data_cached,
-    run_analysis,
-    _ai_report_worker,
-    _ai_report_job_lock,
-    validate_ticker,
-    _wc_tags_short,
-    _theme_tags_short,
-    _convergence_label,
-)
+import sys
+
+import streamlit as st
+from streamlit.runtime.scriptrunner import get_script_run_ctx
+
+# --- sys.path 防護：必須在任何專案模組 import 之前 ---
+# Streamlit 每輪 script run 開始時把「主腳本路徑」insert 到 sys.path[0]、結束時 remove
+# (streamlit/runtime/scriptrunner/exec_code.py::modified_sys_path，1.52.2 實測插入的是
+# 字串 "app.py")。切換頁面時新舊兩輪會短暫並行 (runner.fastReruns)，舊輪的 remove 讓
+# sys.path 整體左移一格，另一條 thread 正在走訪 sys.path 的 import 就會跳過下一個 entry。
+# 專案根目錄在 sys.path 只以 '' (cwd) 存在，被跳過就是
+# `ModuleNotFoundError: No module named 'weekly_chip_loader'`（2026-11-11 市場掃描實例）。
+# 對策：讓同一個字串在 sys.path 尾端常駐一份，Streamlit 判定「已存在」後不再 insert/remove。
+_ctx = get_script_run_ctx()
+_main_script = getattr(_ctx, "main_script_path", None)
+if _main_script and _main_script not in sys.path[1:]:
+    sys.path.append(_main_script)
 
 logger = logging.getLogger(__name__)
 
@@ -26,40 +25,13 @@ st.set_page_config(
     page_title="StockPulse 智能選股分析系統",
     page_icon="📈",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="auto"
 )
 
-# CSS 美化
-st.markdown("""
-<style>
-    .stApp {
-        background-color: #0e1117;
-    }
-    .stButton>button {
-        width: 100%;
-        background-color: #ff4b4b;
-        color: white;
-    }
-    .main-header {
-        font-size: 2.5rem;
-        color: #fafafa;
-        text-align: center;
-        margin-bottom: 1rem;
-    }
-    /* Increase Sidebar Width - Only when expanded */
-    section[data-testid="stSidebar"][aria-expanded="true"] {
-        min-width: 250px !important;
-        width: 250px !important;
-    }
-</style>
-""", unsafe_allow_html=True)
+from workspace_ui import AI_DRAFT_FIELDS, MACRO_DRAFT_FIELDS, apply_workspace_style, retain_fields
 
-# 標題
-st.markdown('<div class="main-header">📈 StockPulse 智能選股分析系統</div>', unsafe_allow_html=True)
+apply_workspace_style()
 
-# 初始化 session state 用於追蹤是否顯示過免責聲明（expander 預設展開狀態）
-if 'disclaimer_shown' not in st.session_state:
-    st.session_state['disclaimer_shown'] = False
 # 初始化分析快取 session state，避免 KeyError
 for _key in ('df_week_cache', 'df_day_cache', 'force_update_cache', 'fund_cache'):
     if _key not in st.session_state:
@@ -67,7 +39,8 @@ for _key in ('df_week_cache', 'df_day_cache', 'force_update_cache', 'fund_cache'
 
 # 側邊欄
 with st.sidebar:
-    st.caption("Version: v2026.10.28.1")
+    st.html('<div class="sp-brand"><span class="sp-brand-mark" aria-hidden="true">'
+            '<i></i><i></i><i></i></span><span>StockPulse</span></div>')
 
     # 初始化 ticker_input session state（其他模式切回個股時要有預設值）
     if 'ticker_input' not in st.session_state:
@@ -81,15 +54,15 @@ with st.sidebar:
     # 2026-10-28: 'notes' (知識庫) 與 'curation' (題材策展) 從 UI 移除，'portfolio' 移至最前作為預設。
     # 復原方式：把對應 mode 名加回 _mode_options + idx_map (render handler/label 保留為死代碼)
     _mode_options = ['portfolio', 'individual', 'market_scan', 'ai_reports', 'macro']
-    _mode_labels = {'portfolio': '💼 投資組合',
-                    'individual': '📈 個股分析', 'screener': '🔍 自動選股',
-                    'market_scan': '📡 市場掃描', 'ai_reports': '📝 AI 報告',
-                    'strong_stocks': '🌟 強勢股報告',
-                    'macro': '🧭 總經大盤風向',
-                    'brokerage_yt': '📺 投顧追蹤',
-                    'notes': '📚 知識庫',
-                    'curation': '🎨 題材策展'}
-    _current_mode = st.session_state.get('app_mode', 'portfolio')
+    _mode_labels = {
+        'portfolio': ':material/account_balance_wallet: 投資組合',
+        'individual': ':material/candlestick_chart: 個股分析',
+        'market_scan': ':material/travel_explore: 市場掃描',
+        'ai_reports': ':material/article: AI 報告',
+        'macro': ':material/explore: 總經大盤風向',
+    }
+    _initial_mode = 'ai_reports' if st.query_params.get('report') else 'portfolio'
+    _current_mode = st.session_state.get('app_mode', _initial_mode)
     _mode_idx_map = {'portfolio': 0, 'analysis': 1, 'individual': 1,
                      'market_scan': 2, 'ai_reports': 3, 'macro': 4}
     if st.session_state.get('mode_radio') not in (None, *_mode_options):
@@ -97,40 +70,27 @@ with st.sidebar:
     # 預設對應 portfolio 在順序中的位置 = 0
     _mode_idx = _mode_idx_map.get(_current_mode, 0)
     app_mode = st.radio(
-        "功能模式",
+        "工作區",
         options=_mode_options,
         format_func=lambda x: _mode_labels[x],
         index=_mode_idx,
         key='mode_radio',
-        horizontal=True,
-        label_visibility="collapsed",
+        horizontal=False,
     )
-    # screener / notes / curation 從 UI 移除；未匹配選項對應 individual -> analysis
-    if app_mode == 'portfolio':
-        st.session_state['app_mode'] = 'portfolio'
-    elif app_mode == 'market_scan':
-        st.session_state['app_mode'] = 'market_scan'
-    elif app_mode == 'ai_reports':
-        st.session_state['app_mode'] = 'ai_reports'
-    elif app_mode == 'strong_stocks':
-        st.session_state['app_mode'] = 'strong_stocks'
-    elif app_mode == 'macro':
-        st.session_state['app_mode'] = 'macro'
-    elif app_mode == 'brokerage_yt':
-        st.session_state['app_mode'] = 'brokerage_yt'
-    elif app_mode == 'notes':
-        st.session_state['app_mode'] = 'notes'
-    elif app_mode == 'curation':
-        st.session_state['app_mode'] = 'curation'
-    else:
-        st.session_state['app_mode'] = 'analysis'
+    st.session_state['app_mode'] = 'analysis' if app_mode == 'individual' else app_mode
+    if app_mode != 'individual':
+        retain_fields(('ticker_input',))
+    if app_mode != 'ai_reports':
+        retain_fields(AI_DRAFT_FIELDS)
+    if app_mode != 'macro':
+        retain_fields(MACRO_DRAFT_FIELDS)
 
-    st.markdown("---")
+    st.divider()
+    st.caption("工具與設定")
 
     # === 一鍵同步報告到 sa-reports (GitHub Pages) ===
-    if st.button("🌐 同步報告到 sa-reports", key='publish_reports_btn', width='stretch',
-                 help="把 data/ai_reports + data/macro_reports 的 HTML 發佈到 "
-                      "sa-reports repo (GitHub Pages)，走 git 認證不需 token"):
+    if st.button("同步報告到 sa-reports", icon=":material/cloud_upload:", key='publish_reports_btn', width='stretch',
+                 help="將個股、總經與已收錄的 CTA 報告發佈到公開的 sa-reports 網站。"):
         try:
             import sys as _sys
             from pathlib import Path as _P
@@ -148,11 +108,8 @@ with st.sidebar:
         except Exception as _e:
             st.error(f"同步失敗：{_e}")
 
-    st.markdown("---")
-
     # === 免責聲明 + 數據來源 + 風險提示（2026-05-06 從主畫面移到 sidebar）===
-    with st.expander("⚠️ 投資風險提示 (請詳閱)",
-                     expanded=not st.session_state['disclaimer_shown']):
+    with st.expander("投資風險與資料來源", icon=":material/info:"):
         st.markdown("""
 **本系統為技術分析輔助工具，所有分析結果僅供參考，不構成任何投資建議。**
 
@@ -178,12 +135,10 @@ with st.sidebar:
 - 用戶應自行承擔投資決策的全部風險
 - 系統開發者不對任何投資損失負責
 """)
-        st.session_state['disclaimer_shown'] = True
-
-    st.markdown("---")
 
     # === Cache 健康度監控 (Cache 三層 P5, 2026-04-29) ===
-    with st.expander("📊 Cache 健康度", expanded=False):
+    @st.dialog("📊 Cache 健康度")
+    def _show_cache_health():
         try:
             from pathlib import Path as _CP
             import json as _CJ
@@ -263,13 +218,10 @@ with st.sidebar:
         except Exception as _e:
             st.caption(f"cache 健康度載入失敗: {_e}")
 
-    st.markdown("---")
+    if st.button("快取健康度", key="cache_health_btn", icon=":material/storage:", width="stretch"):
+        _show_cache_health()
 
-# ====================================================================
-#  大盤儀表板 Banner placeholder（所有模式共用）
-#  於頁面頂端保留位置，等主內容渲染完畢後才填入，避免 cache miss 卡住整頁
-# ====================================================================
-_banner_slot = st.empty()
+    st.caption("Version: v2026.12.02.1")
 
 # 自動選股 2026-05-23 從 UI 移除（daily scheduler 已停 QM/Value/Mode D，
 # UI 顯示會 stale）
@@ -325,25 +277,10 @@ else:
     from portfolio_view import render_portfolio
     render_portfolio()
 
-# ====================================================================
-#  填入大盤儀表板 Banner（延後渲染，讓主內容先顯示）
-#  放檔案最尾端：主內容全部 render 完才執行，fetch 卡住也不阻塞頁面
-#
-#  分流規則 (2026-05-09)：
-#    - macro tab: 不渲染（總經大盤風向 內部已 call 完整 banner）
-#    - individual analysis: 完整 banner（個股分析需要大盤背景）
-#    - 其他 (screener / scan / ai_reports / strong_stocks): 不渲染，避免卡 fetch
-# ====================================================================
-_mode_now = st.session_state.get('app_mode')
-_should_render_banner = (
-    _mode_now == 'analysis' or
-    (_mode_now is None and st.session_state.get('analysis_active', False))
-)
-if _should_render_banner:
+# 個股模式的大盤背景留在分析結果下方，使用者可先操作股票輸入與圖表。
+if st.session_state.get('app_mode') == 'analysis' and st.toggle("顯示大盤背景", key="individual_market_context"):
     try:
         from market_banner import render_market_banner
-        with _banner_slot.container():
-            render_market_banner()
+        render_market_banner()
     except Exception as _banner_err:
         logger.debug("Market banner failed: %s", _banner_err)
-

@@ -16,7 +16,7 @@ import logging
 import subprocess
 import time
 
-from ai_report import _CLAUDE_CLI
+from claude_cli import find_claude_cli, run_claude
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +58,7 @@ def _build_subagent_prompt(title, query_hint, ticker, stock_name):
 """
 
 
-def _run_one_angle(cli, angle, ticker, stock_name, is_us):
+def _run_one_angle(angle, ticker, stock_name, is_us):
     """跑單一研究角度。回傳 (key, title, output_or_None)。"""
     key, title, tw_q, us_q = angle
     sid = ticker.replace('.TW', '')
@@ -70,18 +70,10 @@ def _run_one_angle(cli, angle, ticker, stock_name, is_us):
         query = raw_q
     prompt = _build_subagent_prompt(title, query, ticker, stock_name or ticker)
     try:
-        result = subprocess.run(
-            [cli, "-p",
-             "--model", "sonnet",
-             "--effort", "xhigh",  # AGENTS.md:fallback/子代理品質保證
-             "--allowedTools", "WebSearch,WebFetch",
-             "--output-format", "text"],
-            input=prompt,
-            capture_output=True,
-            text=True,
-            timeout=_SUBAGENT_TIMEOUT,
-            encoding='utf-8',
-        )
+        result = run_claude(prompt, model="sonnet",
+                            effort="xhigh",  # AGENTS.md:fallback/子代理品質保證
+                            allowed_tools="WebSearch,WebFetch",
+                            timeout=_SUBAGENT_TIMEOUT)
         if result.returncode != 0:
             logger.warning("[web_research] angle=%s exit=%s: %s",
                            key, result.returncode, (result.stderr or '')[:200])
@@ -118,8 +110,11 @@ def run_web_research(ticker, stock_name='', is_us=False, progress_cb=None, max_w
             progress_cb(msg)
 
     t0 = time.time()
-    if not _CLAUDE_CLI:
-        logger.warning("[web_research] claude CLI 不存在,跳過研究階段")
+    try:
+        find_claude_cli()
+    except FileNotFoundError as e:
+        # 先擋下來:否則每個角度各自 [WinError 2],log 只剩一排看不出原因的 warning
+        logger.error("[web_research] 找不到 Claude CLI,跳過研究階段: %s", e)
         return {'ok': False, 'brief': None, 'n_angles': 0, 'elapsed_s': 0.0}
 
     # 固定 6 角度 + (使用者有補充關注時) 動態第 7 角度
@@ -131,7 +126,7 @@ def run_web_research(ticker, stock_name='', is_us=False, progress_cb=None, max_w
     _p(f"🔎 多代理研究啟動（{len(angles)} 角度並行 Sonnet）...")
     results = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
-        futs = {ex.submit(_run_one_angle, _CLAUDE_CLI, a, ticker, stock_name, is_us): a
+        futs = {ex.submit(_run_one_angle, a, ticker, stock_name, is_us): a
                 for a in angles}
         for fut in concurrent.futures.as_completed(futs):
             key, title, out = fut.result()

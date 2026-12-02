@@ -610,7 +610,7 @@ class ValueScreener:
         Fetch S&P 500 with basic fundamental filter via yfinance batch.
         Filter: PE > 0, PE < max_pe, volume > threshold.
         """
-        import yfinance as yf
+        from yf_safe import yf_download  # yf.download 不是 thread-safe，見 yf_safe.py
         from momentum_screener import MomentumScreener
         cfg = self.config
 
@@ -622,7 +622,7 @@ class ValueScreener:
 
         self.progress(f"  Downloading {len(tickers)} US tickers (2-day data)...")
         try:
-            data = yf.download(
+            data = yf_download(
                 tickers, period='2d', interval='1d',
                 progress=False, auto_adjust=False, timeout=30,
             )

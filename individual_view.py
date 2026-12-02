@@ -13,11 +13,13 @@ target_ticker 從 view 頂部 3 欄輸入表單寫入 st.session_state['ticker_i
 """
 
 import logging
+from datetime import date
 
 import pandas as pd
 import streamlit as st
 
 from ticker_market import is_tw
+from workspace_ui import section_nav
 
 from fundamental_analysis import (
     get_financial_statements,
@@ -53,35 +55,22 @@ def render_individual():
     _cm = CacheManager()
     _cached_list = _cm.list_cached_tickers()
 
-    _col_hist, _col_ticker, _col_btn = st.columns([2, 2, 1])
-    with _col_hist:
-        if _cached_list:
-            st.selectbox(
-                "🕒 歷史紀錄 (最近20筆)",
-                options=_cached_list,
-                index=None,
-                placeholder="選擇歷史紀錄...",
-                key='history_selected',
-                on_change=on_history_change,
-            )
-        else:
-            st.caption("（尚無歷史紀錄）")
-    with _col_ticker:
-        st.text_input(
-            "輸入股票代號",
-            key='ticker_input',
-            help="例如: 2330, TSM, AAPL",
-        )
-    with _col_btn:
-        st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
-        if st.button("🚀 開始分析", type="primary", width='stretch'):
-            st.session_state['analysis_active'] = True
-            st.session_state['force_run'] = False
-            st.session_state['app_mode'] = 'analysis'
-            # 清 session 快取：強制重跑 run_analysis（但 disk cache 仍 incremental），
-            # 避免今天稍早跑過、figures 被定格在昨天的情況
-            st.session_state.pop('_individual_cache', None)
-            st.rerun()
+    st.title("個股分析")
+    lookup, recent = st.columns([3, 2], vertical_alignment="bottom")
+    with lookup, st.form("individual_lookup", border=False):
+        entry, submit = st.columns([2, 1], vertical_alignment="bottom")
+        entry.text_input("股票代號", key='ticker_input', placeholder="2330 或 AAPL",
+                         help="輸入台股或美股代號")
+        with submit:
+            analyze = st.form_submit_button("開始分析", icon=":material/search:",
+                                            type="primary", width='stretch')
+    if _cached_list:
+        recent.selectbox("最近分析", _cached_list, index=None, placeholder="選擇股票",
+                         key='history_selected', on_change=on_history_change)
+    if analyze:
+        st.session_state['analysis_active'] = True
+        st.session_state['force_run'] = False
+        st.session_state.pop('_individual_cache', None)
 
     # 未啟動分析 → 只保留輸入表單，return
     if not st.session_state.get('analysis_active', False):
@@ -192,7 +181,7 @@ def render_individual():
             status_text.success("✅ 分析完成！")
 
         if stock_meta and 'name' in stock_meta:
-             st.markdown(f"## 🏢 {display_ticker} {stock_meta.get('name', '')}")
+             st.markdown(f"## {display_ticker} {stock_meta.get('name', '')}")
              
              if not df_day.empty and len(df_day) >= 2:
                  last_price = df_day['Close'].iloc[-1]
@@ -203,8 +192,13 @@ def render_individual():
                  # Combine Price and Fundamentals
                  # Row 1: Price | P/E | EPS | Yield | P/B | ROE
                  
-                 st.markdown("##### 概況與基本面")
-                 
+                 price_day = pd.Timestamp(df_day.index[-1]).date()
+                 currency = stock_meta.get('currency') or ("TWD" if is_tw(display_ticker) else "USD")
+                 age = (date.today() - price_day).days
+                 freshness = f"（{age} 天前）" if age > 0 else ""
+                 st.caption(f"日線資料日期 {price_day}{freshness} · {currency} · "
+                            f"產業 {stock_meta.get('sector') or '—'}")
+
                  # Dynamic Columns: Price(1) + Fund(5) = 6 columns
                  c_price, c_pe, c_eps, c_yield, c_pb, c_roe = st.columns(6)
                  
@@ -226,20 +220,6 @@ def render_individual():
                      c_pb.metric("淨值比", "N/A")
                      c_roe.metric("ROE", "N/A")
 
-                 # Row 2: Sector | Currency | Market Cap (Optional)
-                 # 資料新鮮度指示
-                 data_date = df_day.index[-1]
-                 import datetime as _dt
-                 days_ago = (_dt.datetime.now() - data_date).days
-                 freshness = f"📅 {data_date.strftime('%Y-%m-%d')}"
-                 if days_ago == 0:
-                     freshness += " (今日)"
-                 elif days_ago == 1:
-                     freshness += " (昨日)"
-                 elif days_ago > 1:
-                     freshness += f" ({days_ago} 天前)"
-                 st.caption(f"產業: {stock_meta.get('sector', 'N/A')} | 幣別: {stock_meta.get('currency', 'TWD')} | 資料: {freshness}")
-        
         # 顯示如果有錯誤
                  
 
@@ -261,23 +241,15 @@ def render_individual():
             
             # [NEW] 美股籌碼數據預載
             us_chip_data = None
-            if source and isinstance(source, str) and not is_tw(source):
-                with st.spinner("📊 載入美股籌碼..."):
-                    try:
-                        from us_stock_chip import USStockChipAnalyzer
-                        us_analyzer = USStockChipAnalyzer()
-                        us_chip_data, us_err = us_analyzer.get_chip_data(source)
-                        if us_err:
-                            logger.warning(f"US Chip Warning: {us_err}")
-                            st.warning(f"⚠️ 美股籌碼資料警告: {us_err}")
-                    except Exception as e:
-                        logger.error(f"US Chip Load Error: {e}", exc_info=True)
-                        st.warning(f"⚠️ 美股籌碼預載失敗: {e}")
+            if not is_tw(display_ticker):
+                us_chip_data, us_err = _us_chip_for_analysis(source)
+                if us_err:
+                    st.warning(f"美股籌碼資料暫時無法取得：{us_err}")
 
             # Cache report in session_state to avoid re-running on every rerun
             # (prevents widget tree shifts that reset tab selection)
             _report_cache_key = f"_report_{display_ticker}"
-            if _report_cache_key not in st.session_state or is_force:
+            if not _ind_cache_hit or _report_cache_key not in st.session_state:
                 with st.spinner("🤖 AI 分析中..."):
                     analyzer = TechnicalAnalyzer(
                         display_ticker,
@@ -500,9 +472,32 @@ def render_individual():
         except Exception as _e:
             pass  # best-effort, 不影響主 flow
 
-        tab1, tab2, tab3, tab4, tab6 = st.tabs(
-            ["週K", "日K", "籌碼面", "🏢 基本面", "📊 除息/營收"])
+        _render_details(figures, source, display_ticker, df_day, stock_meta, fund_data, chip_data)
 
+    except Exception as e:
+        status_text.error(f"❌ 發生未預期錯誤: {e}")
+        st.exception(e)
+
+
+def _us_chip_for_analysis(ticker):
+    """總覽與籌碼頁共用本次分析，重新送出股票會取得新的資料。"""
+    analysis = st.session_state['_individual_cache']
+    if 'us_chip_result' not in analysis:
+        try:
+            from us_stock_chip import USStockChipAnalyzer
+            with st.spinner("載入美股籌碼…"):
+                analysis['us_chip_result'] = USStockChipAnalyzer().get_chip_data(ticker)
+        except Exception as e:
+            logger.warning("US chip data unavailable: %s", e)
+            analysis['us_chip_result'] = (None, str(e))
+    return analysis['us_chip_result']
+
+
+@st.fragment
+def _render_details(figures, source, display_ticker, df_day, stock_meta, fund_data, chip_data):
+    with st.container(key="stock_analysis_details"):
+        detail = section_nav("分析明細", ["週K", "日K", "籌碼面", "基本面", "除息與營收"],
+                             key="individual_detail")
         # TradingView/三竹 風格的互動：滾輪縮放 + 拖曳平移 + 清理 modebar
         _kline_config = {
             'scrollZoom': True,
@@ -514,19 +509,19 @@ def render_individual():
             ],
         }
 
-        with tab1:
+        if detail == "週K":
             if 'Weekly' in figures:
                 st.plotly_chart(figures['Weekly'], width='stretch', config=_kline_config)
             else:
                 st.warning("⚠️ 無法產生週線圖表 (請查看上方錯誤訊息)")
 
-        with tab2:
+        elif detail == "日K":
             if 'Daily' in figures:
                 st.plotly_chart(figures['Daily'], width='stretch', config=_kline_config)
             else:
                 st.warning("⚠️ 無法產生日線圖表 (請查看上方錯誤訊息)")
 
-        with tab3:
+        elif detail == "籌碼面":
             # 籌碼資料更新時間提醒
             st.info("⏰ **籌碼資料更新時間**：每日晚上 21:30 之後更新（T+0 日資料）")
 
@@ -653,14 +648,6 @@ def render_individual():
             if source and isinstance(source, str) and is_tw(source):
                  # 嘗試抓取籌碼數據
                  try:
-                     loading_msg = st.empty()
-                     loading_msg.info(f"⏳ 正在抓取 {display_ticker} 近一年籌碼數據 (FinMind)...")
-
-                     # Use force state from session_state
-                     is_force = st.session_state.get('force_update_cache', False)
-                     chip_data = get_chip_data_cached(source, is_force)
-                     loading_msg.empty() # Clear message
-                     
                      if chip_data:
                          st.success(f"✅ {display_ticker} 籌碼數據讀取成功")
                          
@@ -1059,7 +1046,7 @@ def render_individual():
                              st.info(f"💡 集保股權分散暫不可用: {tdcc_err}")
 
                      else:
-                         st.error(f"❌ 籌碼讀取失敗: {err}")
+                         st.info("本次分析未取得台股籌碼資料，可重新按「開始分析」更新。")
                  except Exception as e:
                      st.error(f"❌ 發生錯誤: {e}")
             
@@ -1068,15 +1055,7 @@ def render_individual():
                 try:
                     st.markdown("### 🇺🇸 美股籌碼分析 (US Stock Chip Analysis)")
                     
-                    loading_msg = st.empty()
-                    loading_msg.info(f"⏳ 正在取得 {display_ticker} 美股籌碼數據...")
-                    
-                    from us_stock_chip import USStockChipAnalyzer
-                    us_analyzer = USStockChipAnalyzer()
-                    us_chip, us_err = us_analyzer.get_chip_data(source)
-                    
-                    loading_msg.empty()
-                    
+                    us_chip, us_err = _us_chip_for_analysis(source)
                     if us_chip:
                         st.success(f"✅ {display_ticker} 美股籌碼數據讀取成功")
                         
@@ -1307,7 +1286,9 @@ def render_individual():
             else:
                  st.info("💡 籌碼分析支援台股代號 (如 2330) 與美股代號 (如 AAPL, NVDA)。CSV 模式不支援。")
 
-        with tab4:
+        elif detail == "基本面":
+             import plotly.graph_objects as go
+
              st.markdown("### 🏢 基本面數據 (Fundamentals)")
              
              # 1. Company Profile
@@ -1539,7 +1520,7 @@ def render_individual():
         # ==========================================
         # Tab 5: 除息/營收分析（原 Tab 6，情緒/期權已移至大盤儀表板）
         # ==========================================
-        with tab6:
+        elif detail == "除息與營收":
             st.markdown("#### 📊 除權息行事曆 & 月營收追蹤")
             stock_id_clean = display_ticker.split('.')[0] if '.' in display_ticker else display_ticker
 
@@ -1629,8 +1610,3 @@ def render_individual():
 
                 except ImportError:
                     st.info("dividend_revenue 模組尚未安裝")
-
-    except Exception as e:
-        status_text.error(f"❌ 發生未預期錯誤: {e}")
-        st.exception(e)
-

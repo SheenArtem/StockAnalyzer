@@ -301,7 +301,7 @@ def test_load_and_resample_picks_tw_source(ticker, expect_tw_source, monkeypatch
         return pd.DataFrame()
 
     monkeypatch.setattr(ta, 'fetch_from_finmind', fake_finmind)
-    monkeypatch.setattr(ta.yf, 'download', fake_yf_download)
+    monkeypatch.setattr(ta, 'yf_history', fake_yf_download)
     # 強制走 cache miss 路徑，不讀既有 cache
     monkeypatch.setattr(ta, '_try_intraday_quote_as_today_bar', lambda x: None)
 

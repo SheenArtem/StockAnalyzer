@@ -430,11 +430,24 @@ def summarize(holdings: dict, prices: dict) -> tuple:
 #  淨值曲線（時間加權報酬 TWR，中和買賣現金流）
 # ====================================================================
 
-def build_nav_series(transactions: list, price_history: dict, market: str):
+def nav_close_prices(series):
+    """績效用的日收盤。保留交易所當地日期，無效價格或日期重複時留為缺值。"""
+    if series is None:
+        return pd.Series(dtype=float, index=pd.DatetimeIndex([]))
+    close = pd.to_numeric(series, errors='coerce').copy()
+    close.index = pd.DatetimeIndex(close.index).tz_localize(None).normalize()
+    close = close[close.index.notna()]
+    if not close.index.is_unique:
+        close = close.mask(close.index.duplicated(keep=False))
+        close = close[~close.index.duplicated()]
+    return close.where((close > 0) & (close < float('inf'))).sort_index()
+
+
+def build_nav_series(transactions: list, price_history: dict, market: str, *, market_dates=None):
     """逐日 TWR 淨值曲線（單一市場；不同幣別不混算）。
 
     transactions: 全部交易；price_history: {ticker: pandas.Series(Close, DatetimeIndex)}；
-    market: 'tw' | 'us'。
+    market: 'tw' | 'us'。market_dates 可傳同市場指數實際有收盤的日期，補足估值日。
 
     回傳 DataFrame(index=交易日)，欄：
       mv   當日收盤持股市值
@@ -444,7 +457,8 @@ def build_nav_series(transactions: list, price_history: dict, market: str):
            當日帳面損益不會被算到舊部位頭上；mv 欄位本身仍是真實收盤市值。
       nav  淨值指數（起始 1.0）；prev_mv=0（尚未建倉/全數出場）當日 ret=0
            —— 已知限制：首日或空倉日的當沖已實現損益無分母可歸屬，不進 nav。
-    無足夠資料 -> 空 DataFrame。
+    無足夠資料回空 DataFrame。缺少持股估值時，attrs['missing_prices'] 列各代號第一個缺價日。
+    兩筆收盤之間，無交易的估值日可沿用前收，attrs['carried_price_days'] 記錄這些日數。
 
     以 TWR 中和加減碼時點，讓 nav / Sharpe 反映「策略」表現而非資金進出時機。
     """
@@ -454,40 +468,51 @@ def build_nav_series(transactions: list, price_history: dict, market: str):
     if not txns:
         return empty
 
-    tickers = sorted({t['ticker'] for t in txns})
-    ph = {tk: price_history[tk].sort_index() for tk in tickers
-          if tk in price_history and len(price_history.get(tk, [])) > 0}
-    if not ph:
+    first_trade = {}
+    for t in txns:
+        first_trade.setdefault(t['ticker'], pd.Timestamp(t['date']))
+    tickers = sorted(first_trade)
+    # 保留所有交易代號的欄位，抓不到行情的股票也參與完整性檢查。
+    closes = pd.DataFrame({tk: nav_close_prices(price_history.get(tk)) for tk in tickers})
+    dates = closes.index
+    if market_dates is not None:
+        market_dates = pd.DatetimeIndex(market_dates).tz_localize(None).normalize().dropna().unique()
+        if not dates.empty:
+            # 指數可佐證交易日；績效區間由持股行情與交易決定。
+            last_needed = max(dates.max(), pd.Timestamp(txns[-1]['date']))
+            market_dates = market_dates[market_dates <= last_needed]
+        dates = dates.union(market_dates)
+    dates = dates.sort_values()
+    missing = {tk: day.date() for tk, day in first_trade.items()
+               if dates.empty or day < dates[0]
+               or (day <= dates[-1] and not closes[tk].notna().any())}
+    if missing:
+        empty.attrs['missing_prices'] = missing
         return empty
 
-    idx = None
-    for s in ph.values():
-        idx = s.index if idx is None else idx.union(s.index)
-    first = pd.Timestamp(min(t['date'] for t in txns))
-    idx = idx[idx >= first].sort_values()
-    if len(idx) == 0:
+    idx = dates[dates >= pd.Timestamp(txns[0]['date'])]
+    if idx.empty:
         return empty
 
     def _eff(dstr):
         later = idx[idx >= pd.Timestamp(dstr)]
         return later[0] if len(later) else None
 
-    price_df = pd.DataFrame(index=idx)
-    for tk, s in ph.items():
-        price_df[tk] = s.reindex(idx, method='ffill')
-
-    shares = pd.DataFrame(0.0, index=idx, columns=list(ph.keys()))
+    observed = closes.reindex(dates)
+    # 僅在行情涵蓋區間內沿用前收，不能拿一個舊價格無限延伸整段績效。
+    price_df = observed.ffill(limit_area='inside').loc[idx]
+    shares = pd.DataFrame(0.0, index=idx, columns=tickers)
     flow = pd.Series(0.0, index=idx)
+    trade_days = set()
     # 當日買進的股數與現金成本（含手續費），用來把新部位以成交成本入帳，見下方說明
-    buy_qty = pd.DataFrame(0.0, index=idx, columns=list(ph.keys()))
-    buy_cost = pd.DataFrame(0.0, index=idx, columns=list(ph.keys()))
+    buy_qty = pd.DataFrame(0.0, index=idx, columns=tickers)
+    buy_cost = pd.DataFrame(0.0, index=idx, columns=tickers)
     for t in txns:
         tk = t['ticker']
-        if tk not in shares.columns:
-            continue
         ed = _eff(t['date'])
         if ed is None:
             continue
+        trade_days.add(ed)
         s_qty = float(t['shares'])
         px = float(t['price'])
         fee = float(t.get('fee', 0) or 0)
@@ -501,6 +526,15 @@ def build_nav_series(transactions: list, price_history: dict, market: str):
             shares.loc[shares.index >= ed, tk] -= s_qty
             flow.loc[ed] -= (s_qty * px - fee - tax)
 
+    # 有交易時，當日收盤市值會作為新資金進出後的報酬分母，須使用實際收盤。
+    traded = sorted(trade_days)
+    price_df.loc[traded] = observed.loc[traded]
+    held = shares.gt(_EPS)
+    gaps = held & price_df.isna()
+    if gaps.any().any():
+        empty.attrs['missing_prices'] = {tk: gaps[tk].idxmax().date() for tk in tickers if gaps[tk].any()}
+        return empty
+    carried_days = (held & observed.loc[idx].isna()).any(axis=1).sum()
     mv = (shares * price_df).fillna(0.0).sum(axis=1)
 
     # ---- TWR 分子用的市值：當日淨增部位以「成交成本」計價 ----
@@ -531,7 +565,9 @@ def build_nav_series(transactions: list, price_history: dict, market: str):
         nav.loc[d] = cur_nav
         prev_mv = float(mv.loc[d])
 
-    return pd.DataFrame({'mv': mv, 'flow': flow, 'ret': ret, 'nav': nav})
+    result = pd.DataFrame({'mv': mv, 'flow': flow, 'ret': ret, 'nav': nav})
+    result.attrs['carried_price_days'] = int(carried_days)
+    return result
 
 
 def ytd_baseline(series, year: int):

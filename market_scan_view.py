@@ -1,6 +1,6 @@
 """市場掃描 view (Phase D 從 app.py 抽出)
 
-對應 app_mode == 'market_scan' 的整段邏輯，目前 2 個 tab:
+對應 app_mode == 'market_scan'，可選兩種排行榜：
 - 法人週榜 (BL-4 三大法人週報，4 維度 × 6 排行：連買連賣天數 + 當週買賣超金額 + 當週買賣超張數)
 - 當週成交活躍榜 (個股總成交金額/張數 Top 30，從 ohlcv_tw.parquet 即時計算)
 
@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+
+from workspace_ui import section_nav
 
 logger = logging.getLogger(__name__)
 
@@ -112,21 +114,40 @@ def _compute_weekly_turnover(top_n: int = 30):
     return metadata, {'amount': top_amount, 'volume': top_volume}
 
 
+def _open_individual(ticker):
+    # 按鈕 callback 在下一輪側欄 radio 建立前執行。
+    st.session_state['mode_radio'] = 'individual'
+    st.session_state['ticker_input'] = ticker
+    st.session_state['analysis_active'] = True
+    st.session_state['force_run'] = False
+
+
+def _stock_picker(stocks, prefix):
+    names = stocks.drop_duplicates('stock_id').set_index('stock_id')['stock_name'].to_dict()
+    if not names:
+        return
+    pick, action = st.columns([3, 1], vertical_alignment="bottom")
+    ticker = pick.selectbox("從榜單選股", list(names), index=None,
+                            placeholder="搜尋代號或名稱", format_func=lambda t: f"{t} {names[t]}",
+                            key=f'{prefix}_pick')
+    action.button("個股分析", icon=":material/arrow_forward:", key=f'{prefix}_btn',
+                  disabled=ticker is None, on_click=_open_individual, args=(ticker,), width='stretch')
+
+
 def render_market_scan():
-    """渲染市場掃描 mode (2 tab: 法人週榜 / 成交活躍榜)。"""
+    """只載入目前選取的市場排行榜。"""
     # ====================================================================
     #  📡 市場掃描 mode
-    #  Tab 1: 法人週榜 (BL-4 三大法人週報，4 維度 × 6 排行 = 24 個 Top 10)
-    #  Tab 2: 當週成交活躍榜 (個股總成交金額/張數 Top 30)
+    #  法人週榜 (BL-4 三大法人週報，4 維度 × 6 排行 = 24 個 Top 10)
+    #  當週成交活躍榜 (個股總成交金額/張數 Top 30)
     # ====================================================================
-    st.title("📡 市場掃描")
-
-    _ms_tab_chip, _ms_tab_turnover = st.tabs(["📊 法人週榜", "📈 當週成交活躍榜"])
+    st.title("市場掃描")
+    board = section_nav("排行榜", ["📊 法人週榜", "📈 當週成交活躍榜"], key="ms_board")
 
     # ----------------------------------------------------------------
-    # Tab 1: 法人週榜
+    # 法人週榜
     # ----------------------------------------------------------------
-    with _ms_tab_chip:
+    if board == "📊 法人週榜":
         from weekly_chip_loader import (
             load_latest as _wc_load,
             get_metadata as _wc_meta,
@@ -141,9 +162,7 @@ def render_market_scan():
         else:
             _week_end_str = _wc_md['week_end'].strftime('%Y-%m-%d')
             st.caption(
-                f"統計窗口收尾於 **{_week_end_str}** · 共 {_wc_md['unique_stocks']} 檔上榜 · "
-                f"全市場掃描 · 4 維度 × 6 排行 = 24 個 Top 10 · "
-                f"每週六 08:00 自動更新"
+                f"截至 **{_week_end_str}** · {_wc_md['unique_stocks']} 檔上榜 · 每週六 08:00 更新"
             )
 
             # 維度 selectbox
@@ -153,6 +172,8 @@ def render_market_scan():
                 format_func=lambda d: _WC_DIM_LABELS[d],
                 key='ms_dim_choice',
             )
+
+            _stock_picker(_wc_df.loc[_wc_df['dim'] == _dim_choice], 'ms_jump')
 
             # 6 個 ranking 欄位顯示 (2 row × 3 col：第 1 row 買超，第 2 row 賣超)
             _row_buy = st.columns(3)
@@ -201,27 +222,10 @@ def render_market_scan():
                     st.dataframe(_disp, hide_index=True, width='stretch',
                                   column_config=_col_cfg)
 
-            st.markdown("---")
-            # 跳轉個股分析功能
-            with st.expander("🔍 跳轉個股分析（從週榜挑股深入研究）", expanded=False):
-                _all_ids = _wc_df[_wc_df['dim'] == _dim_choice]['stock_id'].unique().tolist()
-                if _all_ids:
-                    _picked = st.selectbox(
-                        "選股",
-                        options=[''] + _all_ids,
-                        format_func=lambda s: '— 請選擇 —' if not s else f"{s} {_wc_df[_wc_df['stock_id']==s]['stock_name'].iloc[0]}",
-                        key='ms_jump_pick',
-                    )
-                    if _picked and st.button("🚀 跳到個股分析", key='ms_jump_btn'):
-                        st.session_state['ticker_input'] = _picked
-                        st.session_state['analysis_active'] = True
-                        st.session_state['app_mode'] = 'analysis'
-                        st.rerun()
-
     # ----------------------------------------------------------------
-    # Tab 2: 當週成交活躍榜
+    # 當週成交活躍榜
     # ----------------------------------------------------------------
-    with _ms_tab_turnover:
+    else:
         try:
             _to_md, _to_results = _compute_weekly_turnover(top_n=30)
         except Exception as e:
@@ -234,14 +238,14 @@ def render_market_scan():
             _w_start = _to_md['window_start'].strftime('%Y-%m-%d')
             _w_end = _to_md['window_end'].strftime('%Y-%m-%d')
             st.caption(
-                f"統計窗口 **{_w_start} ~ {_w_end}** ({_to_md['window_days']} 個交易日，自動 skip 國定假日) · "
-                f"Universe 普通股 {_to_md['universe_size']} 檔 (排除 ETF/權證) · "
-                f"資料源: ohlcv_tw.parquet"
+                f"**{_w_start} 至 {_w_end}** · {_to_md['window_days']} 個交易日 · "
+                f"{_to_md['universe_size']} 檔普通股（排除 ETF 與權證）"
             )
 
-            # 兩個表格並列顯示：成交金額 + 成交張數，全部 30 筆無 scrollbar
+            # 兩榜顯示完整排行，表格內可捲動。
             _df_amt = _to_results['amount'].copy()
             _df_vol = _to_results['volume'].copy()
+            _stock_picker(pd.concat([_df_amt, _df_vol]), 'ms_turnover_jump')
 
             _col_cfg_amt = {
                 '#': st.column_config.NumberColumn(width='small'),
@@ -259,10 +263,9 @@ def render_market_scan():
                 _disp_amt = _df_amt[['rank', 'stock_id', 'stock_name', 'days',
                                      'weekly_amount_b', 'weekly_volume_lots']].copy()
                 _disp_amt.columns = ['#', 'ID', '名稱', '交易日', '週成交額(億)', '週成交量(張)']
-                # 30 rows: row=35px, header=38px, +3px padding = 1091
                 st.dataframe(_disp_amt, hide_index=True, width='stretch',
                              column_config=_col_cfg_amt,
-                             height=35 * (len(_disp_amt) + 1) + 3)
+                             height=min(455, 35 * (len(_disp_amt) + 1) + 3))
             with _ms_col_b:
                 st.markdown("**📦 週成交張數 Top 30**")
                 _disp_vol = _df_vol[['rank', 'stock_id', 'stock_name', 'days',
@@ -270,22 +273,4 @@ def render_market_scan():
                 _disp_vol.columns = ['#', 'ID', '名稱', '交易日', '週成交量(張)', '週成交額(億)']
                 st.dataframe(_disp_vol, hide_index=True, width='stretch',
                              column_config=_col_cfg_vol,
-                             height=35 * (len(_disp_vol) + 1) + 3)
-
-            with st.expander("🔍 跳轉個股分析（從活躍榜挑股深入研究）", expanded=False):
-                # 跳轉用 union 兩榜的 stock_id（金額榜 + 張數榜）
-                _df = pd.concat([_df_amt, _df_vol]).drop_duplicates(subset='stock_id')
-                _ids = _df['stock_id'].tolist()
-                _name_map = dict(zip(_df['stock_id'], _df['stock_name']))
-                if _ids:
-                    _picked = st.selectbox(
-                        "選股",
-                        options=[''] + _ids,
-                        format_func=lambda s: '— 請選擇 —' if not s else f"{s} {_name_map.get(s, '')}",
-                        key='ms_turnover_jump_pick',
-                    )
-                    if _picked and st.button("🚀 跳到個股分析", key='ms_turnover_jump_btn'):
-                        st.session_state['ticker_input'] = _picked
-                        st.session_state['analysis_active'] = True
-                        st.session_state['app_mode'] = 'analysis'
-                        st.rerun()
+                             height=min(455, 35 * (len(_disp_vol) + 1) + 3))

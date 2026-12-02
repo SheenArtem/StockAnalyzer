@@ -9,14 +9,13 @@ if sys.stdout and hasattr(sys.stdout, 'encoding') and sys.stdout.encoding and sy
 if sys.stderr and hasattr(sys.stderr, 'encoding') and sys.stderr.encoding and sys.stderr.encoding.lower() in ('cp950', 'cp936', 'cp932'):
     sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
 
-import yfinance as yf
-import mplfinance as mpf
 import pandas as pd
 import numpy as np
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 from pattern_recognition import identify_patterns
 from ticker_market import market_of, is_tw, tw_core
+# ⚠️ 不要直接呼叫 yf.download：它不是 thread-safe，會拿到別檔的資料並被寫進 cache
+# （2026-10-30 九檔美股 cache 被寫成別檔價量）。單一代號一律走 yf_safe.yf_history。
+from yf_safe import yf_history
 
 
 def calculate_volume_profile(df, days=120, bins=50):
@@ -565,11 +564,12 @@ def fetch_from_finmind(stock_id, start_date=None, max_retries=3):
                 return pd.DataFrame()
     return pd.DataFrame()
 
-def load_and_resample(source, force_update=False):
+def load_and_resample(source, force_update=False, *, latest_possible_session=None):
     """
     智慧數據載入器：
     1. 若輸入是字串 (Ticker) -> 智慧抓取 (.TW -> .TWO -> FinMind)
     2. 若輸入是 DataFrame (CSV) -> 直接使用並自動產生週線
+    latest_possible_session 是投組能確定的最近收盤日，供該頁校正快取新鮮度。
     """
     df_day = pd.DataFrame()
     df_week = pd.DataFrame()
@@ -586,6 +586,20 @@ def load_and_resample(source, force_update=False):
         
         # 1. 嘗試讀取快取 (Price Data)
         cached_df, status, last_date = cm.load_cache(raw_input, 'price', force_reload=force_update)
+
+        if latest_possible_session is not None and not cached_df.empty:
+            last_bar = cached_df.index[-1]
+            if last_bar.date() <= latest_possible_session:
+                # 以實際資料日為準。快取預設用台北時間，包含對美股無意義的盤中 TTL。
+                # 最近兩根須有完整 OHLCV，否則仍走原本的增量補價。
+                recent = cached_df.tail(2).reindex(columns=['Open', 'High', 'Low', 'Close', 'Volume'])
+                covered = (last_bar.date() == latest_possible_session and len(recent) == 2
+                           and cached_df.index.is_monotonic_increasing and cached_df.index.is_unique
+                           and np.isfinite(recent).all().all() and (recent['Close'] >= 0.01).all())
+                if covered:
+                    status = 'hit'
+                else:
+                    status, last_date = 'partial', last_bar
         
         if status == "hit" and not cached_df.empty:
             logger.debug("Cache hit: %s (local)", raw_input)
@@ -624,13 +638,13 @@ def load_and_resample(source, force_update=False):
                      if new_df.empty and not yf_would_error:
                          # Fallback: yfinance
                          try_ticker = f"{tw_id}.TW"
-                         new_df = yf.download(try_ticker, start=start_date_new, interval='1d', progress=False, auto_adjust=False, timeout=30)
+                         new_df = yf_history(try_ticker, start=start_date_new, interval='1d', progress=False, auto_adjust=False, timeout=30)
                          if new_df.empty:
                              try_ticker = f"{tw_id}.TWO"
-                             new_df = yf.download(try_ticker, start=start_date_new, interval='1d', progress=False, auto_adjust=False, timeout=30)
+                             new_df = yf_history(try_ticker, start=start_date_new, interval='1d', progress=False, auto_adjust=False, timeout=30)
                 elif not yf_would_error:
                      # 美股: yfinance
-                     new_df = yf.download(raw_input, start=start_date_new, interval='1d', progress=False, auto_adjust=False, timeout=30)
+                     new_df = yf_history(raw_input, start=start_date_new, interval='1d', progress=False, auto_adjust=False, timeout=30)
                 # else: start_dt is beyond UTC today, skip yf (no data possible anyway)
             except Exception as e:
                 logger.warning("Incremental update failed (%s), falling back to full refetch", e)
@@ -701,7 +715,7 @@ def load_and_resample(source, force_update=False):
                     # Fallback 1: yfinance .TW (上市)
                     try_ticker = f"{tw_id}.TW"
                     logger.info("FinMind empty for %s, trying %s via yfinance", tw_id, try_ticker)
-                    df_day = yf.download(try_ticker, period='10y', interval='1d', progress=False, auto_adjust=False, timeout=30)
+                    df_day = yf_history(try_ticker, period='10y', interval='1d', progress=False, auto_adjust=False, timeout=30)
                     if not df_day.empty:
                         ticker_name = try_ticker
 
@@ -709,7 +723,7 @@ def load_and_resample(source, force_update=False):
                     # Fallback 2: yfinance .TWO (上櫃)
                     try_ticker = f"{tw_id}.TWO"
                     logger.info("Trying %s via yfinance", try_ticker)
-                    df_day = yf.download(try_ticker, period='10y', interval='1d', progress=False, auto_adjust=False, timeout=30)
+                    df_day = yf_history(try_ticker, period='10y', interval='1d', progress=False, auto_adjust=False, timeout=30)
                     if not df_day.empty:
                         ticker_name = try_ticker
 
@@ -720,7 +734,7 @@ def load_and_resample(source, force_update=False):
                 # 2. 美股 (如 TSM, AAPL)，直接透過 yfinance
                 ticker_name = raw_input
                 logger.info("Downloading %s via yfinance", ticker_name)
-                df_day = yf.download(ticker_name, period='10y', interval='1d', progress=False, auto_adjust=False, timeout=30)
+                df_day = yf_history(ticker_name, period='10y', interval='1d', progress=False, auto_adjust=False, timeout=30)
                 stock_meta['name'] = ticker_name
             
             # yfinance 新版對單一 ticker 回 MultiIndex columns ([('Close','AAPL'),...])
@@ -858,6 +872,7 @@ def plot_dual_timeframe(source, force_update=False):
 
 def plot_single_chart(ticker, df, title_suffix, timeframe_label):
     """繪製單張圖表 (包含 5 個面板)"""
+    import mplfinance as mpf
     
     # 裁切數據: 週線看 100 根 (約2年), 日線看 120 根 (約半年)
     bars = 100 if timeframe_label == 'Weekly' else 120
@@ -964,6 +979,9 @@ def plot_interactive_chart(ticker, df, title_suffix, timeframe_label):
     """
     使用 Plotly 繪製互動式 K 線圖 (含成交量、指標)
     """
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
     # 裁切數據
     # 裁切數據
     bars = 100 if timeframe_label == 'Weekly' else 120

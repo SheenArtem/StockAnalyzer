@@ -705,7 +705,7 @@ class MomentumScreener:
             stock_id, stock_name, market, close, change, change_pct,
             open, high, low, volume, trading_value
         """
-        import yfinance as yf
+        from yf_safe import yf_download  # yf.download 不是 thread-safe，見 yf_safe.py
 
         tickers = self._get_us_universe()
         if not tickers:
@@ -715,7 +715,7 @@ class MomentumScreener:
         self.progress(f"  Downloading {len(tickers)} US tickers...")
 
         try:
-            data = yf.download(
+            data = yf_download(
                 tickers, period='2d', interval='1d',
                 progress=False, auto_adjust=False, timeout=30,
             )

@@ -12,9 +12,50 @@ import time
 import pandas as pd
 import streamlit as st
 
+from workspace_ui import AI_DRAFT_FIELDS, distinct_labels, retain_fields, section_nav
 from ui_helpers import _ai_report_job_lock, _ai_report_worker, validate_ticker
 
 logger = logging.getLogger(__name__)
+
+
+@st.fragment(run_every=2)
+def _report_progress(compact=False):
+    job = st.session_state.get('ai_report_job')
+    if not job or job.get('status') != 'running':
+        st.rerun()
+    elapsed = int(time.time() - job['start_time'])
+    st.info(f"{job['ticker']} 報告正在背景產生，已過 {elapsed // 60} 分 {elapsed % 60} 秒。")
+    if compact:
+        return
+    with _ai_report_job_lock:
+        messages = list(job.get('progress', []))
+    if messages:
+        with st.expander("進度", expanded=True):
+            for message in messages:
+                st.write(f"• {message}")
+
+
+def _render_cta_report(report_id):
+    import streamlit.components.v1 as components
+    from tools.publish_reports import CTA_DIR
+
+    pdf = CTA_DIR / f"{report_id}.pdf"
+    try:
+        st.download_button("下載原始 PDF", pdf.read_bytes(), file_name=pdf.name,
+                           mime="application/pdf", on_click="ignore", icon=":material/download:")
+    except OSError as exc:
+        logger.warning("讀取 CTA PDF 失敗：%s", exc)
+        st.warning("目前無法讀取這份報告的 PDF。")
+    try:
+        content = (CTA_DIR / f"{report_id}.html").read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        logger.warning("讀取 CTA 網頁版失敗：%s", exc)
+        st.warning("目前無法讀取這份報告的網頁版。")
+        return
+    # srcdoc 預設繼承外層網址，指定基底才能讓目錄連到內嵌報告自己的章節。
+    content = content.replace("<head>", '<head><base href="about:srcdoc">', 1)
+    content = content.replace("<body>", '<body class="embedded-report">', 1)
+    components.html(content, height=720, scrolling=True)
 
 
 def render_ai_reports():
@@ -30,10 +71,10 @@ def render_ai_reports():
         delete_report as _delete_report,
     )
 
-    _report_tab_gen, _report_tab_lib = st.tabs(["✏️ 生成報告", "📚 報告庫"])
+    st.title("AI 報告")
+    section = section_nav("報告工作區", ["報告庫", "建立報告"], key='ai_section')
 
-    # --- Tab 1: Generate ---
-    with _report_tab_gen:
+    if section == "建立報告":
         # ==========================================================
         # [NEW] 背景生成：job 放 session_state，thread 跑完寫回結果
         # 切換 tab / app_mode 都不中斷；每次 rerun 檢查 job 狀態
@@ -44,7 +85,7 @@ def render_ai_reports():
         if _job and _job.get('status') == 'done':
             _res = _job.get('result') or {}
             st.success(f"✅ **{_job['ticker']}** 報告生成完成！已儲存到報告庫（ID: `{_res.get('rid', 'N/A')}`）")
-            st.info("請切到「📚 報告庫」tab 查看報告內容。")
+            st.caption("可在「報告庫」選取並閱讀這份報告。")
             if st.button("清除通知並繼續", key='ai_clear_done'):
                 del st.session_state['ai_report_job']
                 st.rerun()
@@ -59,22 +100,12 @@ def render_ai_reports():
 
         # --- 顯示執行中的 banner + 自動刷新 ---
         if _job and _job.get('status') == 'running':
-            _elapsed = int(time.time() - _job['start_time'])
-            _mm, _ss = _elapsed // 60, _elapsed % 60
-            st.warning(f"⏳ 正在生成 **{_job['ticker']}** 的研究報告... (已過 {_mm} 分 {_ss} 秒)")
-            st.info("💡 可以安心切換到其他頁面，生成會在背景繼續進行。回到此頁會看到進度。")
-            with st.expander("進度", expanded=True):
-                # H4: 用 list() 快照避免 worker thread append 時 iterate 出錯
-                with _ai_report_job_lock:
-                    _progress_snapshot = list(_job.get('progress', []))
-                for _msg in _progress_snapshot:
-                    st.write(f"• {_msg}")
-            # Auto-refresh every 2s to update elapsed + progress
-            time.sleep(2)
-            st.rerun()
+            retain_fields(AI_DRAFT_FIELDS)
+            _report_progress()
+            return
 
         # --- 輸入區（執行中時禁用） ---
-        st.markdown("輸入股票代號，Claude AI 將根據系統所有數據生成深度研究報告。")
+        st.subheader("建立個股研究報告")
         _is_running = _job is not None and _job.get('status') == 'running'
 
         _col_t, _ = st.columns([3, 2])
@@ -278,7 +309,7 @@ def render_ai_reports():
                                     _meta_ticker, _html_or_err,
                                     json_data=_json_data,
                                 )
-                                st.success(f"✅ 已存到報告庫 (ID: `{_rid}`)，切到「📚 報告庫」tab 查看")
+                                st.success(f"✅ 已存到報告庫 (ID: `{_rid}`)，可到「報告庫」查看")
                                 st.session_state.pop('ai_paste_textarea', None)
                     elif _ai_format == 'html' and _paste_html_mode == 'fullhtml':
                         # 整頁 HTML 直存：不解析 JSON、不灌模板、不寫 sidecar；ticker 只能靠上方表單
@@ -295,7 +326,7 @@ def render_ai_reports():
                                     st.warning("⚠️ 內容不像完整 HTML（沒 `<!DOCTYPE` 或 `<html` 開頭），仍會存檔但可能無法正常顯示。")
                                 from ai_report import save_report_html
                                 _rid = save_report_html(_save_ticker, _paste, json_data=None)
-                                st.success(f"✅ 已存到報告庫 (ID: `{_rid}`)，切到「📚 報告庫」tab 查看")
+                                st.success(f"✅ 已存到報告庫 (ID: `{_rid}`)，可到「報告庫」查看")
                                 st.session_state.pop('ai_paste_textarea', None)
                     else:
                         # MD 路徑：無法自動抓 ticker，必須靠 form
@@ -309,22 +340,34 @@ def render_ai_reports():
                             else:
                                 from ai_report import save_report
                                 _rid = save_report(_save_ticker, _paste)
-                                st.success(f"✅ 已存到報告庫 (ID: `{_rid}`)，切到「📚 報告庫」tab 查看")
+                                st.success(f"✅ 已存到報告庫 (ID: `{_rid}`)，可到「報告庫」查看")
                                 st.session_state.pop('ai_paste_textarea', None)
                 except Exception as _save_err:
                     st.error(f"儲存失敗: {type(_save_err).__name__}: {_save_err}")
 
-    # --- Tab 2: Library ---
-    with _report_tab_lib:
-        _index = _load_index()
+    else:
+        # 隱藏表單時保留選填問題與還未儲存的報告草稿。
+        retain_fields(AI_DRAFT_FIELDS)
+        job = st.session_state.get('ai_report_job')
+        if job and job.get('status') == 'running':
+            _report_progress(compact=True)
+        from tools.publish_reports import load_cta_index
+        _index = list(_load_index())
+        try:
+            _index.extend(dict(r, format='cta') for r in load_cta_index())
+        except (OSError, ValueError, KeyError) as exc:
+            logger.warning("讀取 CTA 目錄失敗：%s", exc)
+            st.warning("目前無法讀取 CTA 報告目錄。")
 
         if not _index:
-            st.info("報告庫是空的。請先在「✏️ 生成報告」tab 生成報告。")
+            with st.container(border=True):
+                st.subheader("還沒有研究報告")
+                st.write("在「建立報告」輸入股票代號。完成後即可在這裡閱讀或下載。")
         else:
             # Filter
             _all_tickers = sorted(set(r['ticker'] for r in _index))
             _filter_ticker = st.selectbox(
-                "篩選股票", ['全部'] + _all_tickers, key='report_filter_ticker')
+                "篩選股票或市場", ['全部'] + _all_tickers, key='report_filter_ticker')
 
             _filtered = _index if _filter_ticker == '全部' else [
                 r for r in _index if r['ticker'] == _filter_ticker]
@@ -332,7 +375,7 @@ def render_ai_reports():
 
             st.caption(f"共 {len(_filtered)} 篇報告")
 
-            # === 確認刪除 modal (2026-06-16)：點報告列的 🗑️ → 跳此確認視窗 ===
+            # 刪除前獨立確認所選的報告 ID。
             @st.dialog("確認刪除報告")
             def _confirm_delete_dialog(report_id, label):
                 st.warning(f"確定要刪除 **{label}** 嗎？此操作不可復原。")
@@ -340,102 +383,52 @@ def render_ai_reports():
                 _dc1, _dc2 = st.columns(2)
                 if _dc1.button("✅ 確認刪除", type='primary', key=f'confirm_del_{report_id}'):
                     _delete_report(report_id)
-                    st.session_state.pop('report_pending_delete', None)
                     st.rerun()
                 if _dc2.button("取消", key=f'cancel_del_{report_id}'):
-                    st.session_state.pop('report_pending_delete', None)
                     st.rerun()
 
-            # Report list：每列右側一顆 🗑️，點了開確認 modal
-            _col_ratio = [2.6, 1.4, 2, 1.3, 1.3, 0.8]
-            _hdr = st.columns(_col_ratio)
-            for _c, _t in zip(_hdr, ['日期', '股票', '格式', '觸發', '趨勢', '']):
-                # _t 為空時不可用 "**{}**" → "****" 會被 markdown 當成水平線 <hr>
-                if _t:
-                    _c.markdown(f"**{_t}**")
-            # 固定高度捲動容器：報告多時列表自己內部捲動，不把下方檢視器推很遠 (2026-06-16)
-            with st.container(height=400):
-                for _r in _filtered:
-                    _rid = _r['report_id']
-                    _fmt = _r.get('format', 'md')
-                    _fmt_label = '📊 儀表板' if _fmt == 'html' else '📝 Markdown'
-                    _ts = _r.get('trigger_score')
-                    _trs = _r.get('trend_score')
-                    _row = st.columns(_col_ratio)
-                    _row[0].write(f"{_r.get('date', '')} {_r.get('time', '')[:5]}")
-                    _row[1].write(_r['ticker'])
-                    _row[2].write(_fmt_label)
-                    _row[3].write(f"{_ts:.1f}" if isinstance(_ts, (int, float)) else "—")
-                    _row[4].write(f"{_trs:.0f}" if isinstance(_trs, (int, float)) else "—")
-                    if _row[5].button("🗑️", key=f'rowdel_{_rid}', help="刪除此報告"):
-                        st.session_state['report_pending_delete'] = {
-                            'id': _rid, 'label': f"{_r.get('date', '')} {_r['ticker']}"}
-                        st.rerun()
+            # 一份可捲動的索引，避免手機逐列堆疊六個欄位或建立大量刪除按鈕。
+            listing = pd.DataFrame([{
+                '日期': f"{r.get('date', '')} {r.get('time', '')[:5]}",
+                '標的': r['ticker'],
+                '報告名稱': r.get('title') or '個股研究報告',
+                '格式': {'html': 'HTML', 'cta': '網頁／PDF'}.get(r.get('format'), 'Markdown'),
+                '觸發分數': r.get('trigger_score'), '趨勢分數': r.get('trend_score'),
+            } for r in _filtered])
+            st.dataframe(listing, hide_index=True, width='stretch', height='auto')
 
-            # 有 pending 刪除 → 開確認 modal
-            _pending = st.session_state.get('report_pending_delete')
-            if _pending:
-                _confirm_delete_dialog(_pending['id'], _pending['label'])
-
-            # Report viewer
-            def _opt_label(r):
-                _f = r.get('format', 'md')
-                _badge = '📊' if _f == 'html' else '📝'
-                return f"{_badge} {r.get('date', '')} {r['ticker']}"
-
-            _report_options = [_opt_label(r) for r in _filtered]
-            _report_ids = [r['report_id'] for r in _filtered]
-            _report_formats = [r.get('format', 'md') for r in _filtered]
-
-            if _report_options:
-                _sel_idx = st.selectbox(
-                    "選擇報告", range(len(_report_options)),
-                    format_func=lambda i: _report_options[i],
-                    key='report_viewer_sel',
-                )
-                _sel_id = _report_ids[_sel_idx]
-                _sel_fmt = _report_formats[_sel_idx]
+            reports = {r['report_id']: r for r in _filtered}
+            labels = distinct_labels({
+                rid: f"{r.get('date', '')} {r.get('time', '')} · "
+                     + (r.get('title') or f"{r['ticker']} · {r.get('format', 'md').upper()}")
+                for rid, r in reports.items()
+            })
+            _report_ids = list(reports)
+            _linked_id = st.query_params.get('report')
+            _initial_index = _report_ids.index(_linked_id) if _linked_id in reports else None
+            _sel_id = st.selectbox("閱讀報告", _report_ids, index=_initial_index,
+                                   format_func=labels.__getitem__, key='report_viewer_sel',
+                                   placeholder="選擇一份報告")
+            if _sel_id is not None:
+                _sel_fmt = reports[_sel_id].get('format', 'md')
+                if _sel_fmt == 'cta':
+                    _render_cta_report(_sel_id)
+                    return
                 _sel_content = _load_content(_sel_id)
 
-                if _sel_content:
-                    st.markdown("---")
+                with st.container(horizontal=True, vertical_alignment="center"):
+                    if _sel_content and _sel_fmt == 'html':
+                        st.download_button("下載完整 HTML", data=_sel_content,
+                                           file_name=f"{_sel_id}.html", mime="text/html",
+                                           key="html_download_btn", icon=":material/download:")
+                    if st.button("刪除此報告", icon=":material/delete:", key='report_delete_btn'):
+                        _confirm_delete_dialog(_sel_id, labels[_sel_id])
 
-                    if _sel_fmt == 'html':
-                        # 工具列：在瀏覽器開啟 + 下載
-                        from ai_report import get_report_filepath as _get_fp
-                        _fp = _get_fp(_sel_id)
-
-                        _c1, _c2, _c3 = st.columns([1.6, 1.6, 6.8])
-                        with _c1:
-                            if _fp and st.button("🌐 在瀏覽器開啟", key='html_open_btn', type='primary', width='stretch'):
-                                import webbrowser
-                                webbrowser.open(f"file:///{_fp.replace(chr(92), '/')}")
-                        with _c2:
-                            st.download_button(
-                                "💾 下載 HTML",
-                                data=_sel_content,
-                                file_name=f"{_sel_id}.html",
-                                mime='text/html',
-                                key='html_download_btn',
-                                width='stretch',
-                            )
-
-                        st.caption("💡 預覽框可內部捲動；要無干擾全覽請點「在瀏覽器開啟」")
-                        # 內嵌 iframe 預覽 — 2026-06-16 報告改單頁直向後整份遠高於 2600px，
-                        # 原本 scrolling=False 會把下半部截掉 → 改 scrolling=True 變可捲動預覽框，
-                        # 不論報告多長都能捲到底不截斷（components.v1.html 不支援 postMessage 動態高度，
-                        # 無法自動貼合內容高，故用固定高 + 內部捲動）。
-                        import streamlit.components.v1 as _components
-                        _components.html(_sel_content, height=2600, scrolling=True)
-                    else:
-                        # 報告含 <span style="color:..."> 顏色標記，需允許 HTML 才能正確渲染
-                        st.markdown(_sel_content, unsafe_allow_html=True)
-
-                    st.markdown("---")
-                    st.caption("此報告由 Claude AI 基於系統數據自動生成，僅供參考，不構成投資建議。")
-
-                    if st.button("🗑️ 刪除此報告", key='report_delete_btn'):
-                        st.session_state['report_pending_delete'] = {
-                            'id': _sel_id, 'label': _report_options[_sel_idx]}
-                        st.rerun()
-
+                if not _sel_content:
+                    st.warning("這筆索引的報告內容無法讀取。")
+                elif _sel_fmt == 'html':
+                    import streamlit.components.v1 as _components
+                    _components.html(_sel_content, height=680, scrolling=True)
+                else:
+                    st.markdown(_sel_content, unsafe_allow_html=True)
+                st.caption("此報告由 AI 根據系統資料生成，供研究參考。")

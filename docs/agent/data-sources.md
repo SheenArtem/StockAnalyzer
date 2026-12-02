@@ -9,6 +9,8 @@ All features MUST follow the same priority to avoid data drift。實作細節（
 |---|---|---|---|
 | Institutional buy/sell | TWSE/TPEX official | FinMind | 統一在 ChipAnalyzer 層 |
 | OHLCV daily（個股讀取）| Disk cache | FinMind → yfinance | `load_and_resample()` |
+| 美股投資組合預設日線報價 | 本機日線快取 | 既有日線補價流程 | 一般美股以紐約時間判斷最近可能收盤的日期。快取最後日期吻合且最近兩筆價量齊備時可直接使用。盤中、結算中及資料不足時沿用原行情流程。畫面顯示實際行情日期。 |
+| 投資組合績效（台、美分市場） | 持股的歷史日收盤 | 無法估值時提示股票與日期，暫停該市場績效 | 同市場指數可補充已觀測交易日及比較基準。兩筆收盤之間且投組當日無交易時可沿用前收，畫面標明估算日數。 |
 | OHLCV daily（TW 全市場日更寫入）| **最後一日：TWSE MI_INDEX + TPEX dailyQuotes 官方 EOD cross-section**；重疊歷史視窗：yfinance 批次 | 官方 lookback 7 天內找不到完整交易日 → 只用 yfinance | `tools/refresh_universe_prices.py`（2026-08-02 起）。被限流／不完整的 yfinance 批次**不得決定 production 的市場日期**；官方 payload 日期也是本輪寫入上限，Yahoo 晚於它的預載／錯標列一律剔除；寫入前過 80% 有量覆蓋率健康度檢查並剔除不健康日期 |
 | OHLCV intraday (today bar) | mis.twse 即時 JSON | FinMind/yfinance daily | TW only 9:00-13:30；單檔/banner 用，**禁批次掃**（5sec/3req 上限）|
 | 美股個股即時報價 | Yahoo **v8** chart `range=1d&interval=1m&includePrePost=true` | 抓不到 → `get_current_prices` 補 EOD | `portfolio_pricing.py`。⚠️ **不要再試 v7 `/quote`**，本機實測 401（需 Cloudflare Worker IP）。常規盤取 `meta.regularMarketPrice`（lag 0~4 秒）；盤前/盤後取 1 分 K 最後一根非空收盤；前收取 `meta.previousClose`（**range 必須 1d**，5d 時 `chartPreviousClose` 會變成視窗基準日）|
@@ -302,6 +304,39 @@ FinMind 有 `taiwan_stock_capital_reduction_reference_price`，抽 24 檔 / 41 �
 釘住）。**夜間鏈刻意只報告不 `--apply`** —— 自動覆寫價格資料風險過高。
 治本後這個 stage 應長期回 0；一旦有發現，就是有新的寫入路徑繞過了防護。
 只掃美股，台股不掃的理由見該檔 docstring。
+
+### ⚠️ `yf.download` 不是 thread-safe —— App 內一律走 `yf_safe`（2026-11-11 治本）
+
+`yfinance.download()` 把結果放在模組層級的全域 dict、由背景 thread 寫入。兩條 thread 同時呼叫時
+A 會拿到 B 的 DataFrame；而且只要有一次提早返回，殘留的背景 thread 會讓之後**循序**的呼叫也
+一路拿到前一檔（實測：並行 40 次有 39 次拿錯；加鎖循序後仍 40 次全錯）。呼叫端把欄位的代號層
+丟掉（`columns.get_level_values(0)`）後，就看不出資料是別檔的。
+
+災情：2026-10-30 投資組合頁兩輪執行重疊（Streamlit `fastReruns`），9 個美股 cache 共 50 列被
+寫成別檔的價量（`GOOG` ← S&P 500、`CRDO` ← `VST`、`TSMX` ← `TSM`…），另有 15 檔缺 26 個交易日。
+每一欄都是合理的正數，數值健康度檢查全部擋不到。
+
+寫任何抓價程式碼時：
+
+1. **單一代號用 `yf_safe.yf_history()`**（走 `Ticker.history()`，不經全域 dict；回傳形狀與
+   `yf.download` 單檔攤平後逐值相同）。**多代號批次才用 `yf_safe.yf_download()`**（加鎖 + 核對
+   回傳的代號，不符就 raise）。App 行程內（repo 根目錄 `*.py`）不得直接呼叫 `yf.download`，
+   `tests/test_yf_safe.py` 有靜態檢查釘住。`tools/` 的批次腳本是獨立單執行緒行程，不受影響。
+2. **判別特徵**：cache 某一段與「另一檔的真實價量」逐列相同（收盤與成交量都對得上）。
+   夜間 `US cache bar scan` 會因偏離幅度大而歸成 `split`，但它**不是**分割。
+3. **修法依基準而定**：混線／缺列而該檔期間內沒有分割 → 只改正／補回那幾列（逐行改寫，其餘
+   位元組不動）；真的分割或分拆（整檔仍是舊基準）→ 整檔 `force_update=True` 重抓。寫入前以
+   第二來源核對（美股：Nasdaq 公開報價 API；S&P 500：CBOE 官方 `SPX_History.csv`）。
+4. ⚠️ **夜間掃描的比對窗很短**：起點是「近期 cache 中最舊的最後一列日期 − 5 天」，這次只涵蓋到
+   10/24，所以每檔只報 3 列（實際 5 列），`WGMI` 10/06～10/12 那段完全沒被看到。要確認範圍
+   必須做全歷史比對（每檔 `Ticker.history(start=cache 首日, auto_adjust=False, actions=True)`，
+   用 `Stock Splits` 排除舊基準的假陽性）。
+5. ⚠️ **分割後的增量更新仍會造假跳空**（既有限制，未改）：`load_and_resample` 的增量路徑只往後
+   append，資料源在分割日回溯調整整段歷史，接縫處就是假跳空。夜間掃描會報 `split`，要人工整檔
+   重抓。2026-11-11 全庫比對找到 6 檔仍是舊基準（`SOXX` / `APH` / `CTVA` / `HON` / `MNST` /
+   `SPGI`），已整檔重抓。
+
+本次修復的備份與逐列清單：`data_cache/repair_backups/20261111_us_cross_ticker/`（含 `manifest.json`）。
 
 ## TW vs US ticker detection
 

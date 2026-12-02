@@ -98,7 +98,7 @@ def detect_market_regime_hmm(market='tw'):
 
     try:
         from hmmlearn.hmm import GaussianHMM
-        import yfinance as yf
+        from yf_safe import yf_history  # yf.download 不是 thread-safe，見 yf_safe.py
     except ImportError:
         logger.warning("hmmlearn not installed, falling back to neutral regime")
         return _cache_fallback(fallback)
@@ -106,8 +106,8 @@ def detect_market_regime_hmm(market='tw'):
     # Fetch index data
     index_ticker = '^TWII' if market == 'tw' else '^GSPC'
     try:
-        idx = yf.download(index_ticker, period='8mo', interval='1d',
-                          progress=False, auto_adjust=True)
+        idx = yf_history(index_ticker, period='8mo', interval='1d',
+                         progress=False, auto_adjust=True)
         if idx is None or len(idx) < 60:
             logger.warning("Insufficient index data for HMM (%s)", index_ticker)
             return _cache_fallback(fallback)

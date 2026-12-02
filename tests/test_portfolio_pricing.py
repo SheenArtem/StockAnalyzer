@@ -1,3 +1,7 @@
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
+
+import pandas as pd
 import pytest
 
 import portfolio_pricing as pp
@@ -127,3 +131,149 @@ def test_get_us_quotes_skips_when_no_meta(monkeypatch):
     monkeypatch.setattr(pp, '_yahoo_chart_result', lambda _sym: None)
     monkeypatch.setattr(pp, '_now_epoch', lambda: 1500)
     assert pp.get_us_quotes(['AAPL']) == {}
+
+
+def _ny_epoch(iso):
+    return datetime.fromisoformat(iso).replace(tzinfo=ZoneInfo('America/New_York')).timestamp()
+
+
+def _bars(dates, closes):
+    return pd.DataFrame({'Open': closes, 'High': closes, 'Low': closes, 'Close': closes,
+                         'Volume': 100}, index=pd.to_datetime(dates))
+
+
+@pytest.fixture()
+def us_cache(tmp_path, monkeypatch):
+    import cache_manager
+    import technical_analysis as ta
+    import tw_calendar
+
+    monkeypatch.setattr(cache_manager, 'CACHE_DIR', str(tmp_path))
+    monkeypatch.setattr(cache_manager.CacheManager, '_is_tw_trading_hours', staticmethod(lambda: False))
+    monkeypatch.setattr(tw_calendar, 'expected_tw_data_date', lambda *a: date(2024, 7, 3))
+    monkeypatch.setattr(pp, '_now_epoch', lambda: _ny_epoch('2024-07-03 04:00'))
+    monkeypatch.setattr(ta, 'yf_history', lambda *a, **kw: pytest.fail('unexpected Yahoo request'))
+    return tmp_path / 'AAPL_price.csv'
+
+
+def test_portfolio_uses_last_us_close_and_reuses_same_history(us_cache, monkeypatch):
+    import portfolio_view as pv
+
+    _bars(['2024-06-28', '2024-07-01', '2024-07-02'], [90, 95, 100]).to_csv(us_cache)
+    monkeypatch.setattr(pv.st, 'session_state', {})
+    monkeypatch.setattr(pp, 'get_price_history', lambda *a: pytest.fail('duplicate daily history load'))
+    quotes, _ = pv._load_prices(['AAPL'], live=False, force=False)
+    assert quotes['AAPL'] == {'price': 100, 'prev_close': 95, 'change_pct': pytest.approx(5 / 95),
+                              'currency': 'USD', 'source': 'eod', 'market_state': 'CLOSED',
+                              'name': 'AAPL', 'asof': '2024-07-02'}
+    closes = pv._load_history(['AAPL'])['AAPL']
+    assert list(closes) == [90, 95, 100]
+
+
+@pytest.mark.parametrize('disk', ['missing', 'old', 'invalid_ohlcv'])
+def test_inadequate_cache_still_loads_price(us_cache, monkeypatch, disk):
+    import technical_analysis as ta
+    import tw_calendar
+
+    fresh = _bars(['2024-07-01', '2024-07-02'], [90, 95])
+    if disk == 'old':
+        fresh.iloc[:1].to_csv(us_cache)
+        # The common cache marks this a hit even though the US session is missing.
+        monkeypatch.setattr(tw_calendar, 'expected_tw_data_date', lambda *a: date(2024, 7, 1))
+    elif disk == 'invalid_ohlcv':
+        fresh.assign(Volume=[100, float('nan')]).to_csv(us_cache)
+    requests = []
+
+    def load(ticker, **kwargs):
+        requests.append(ticker)
+        return fresh
+
+    monkeypatch.setattr(ta, 'yf_history', load)
+    q = pp.get_current_prices(['AAPL'])['AAPL']
+    assert requests == ['AAPL']
+    assert (q['asof'], q['price'], q['prev_close']) == ('2024-07-02', 95, 90)
+
+
+def test_halted_symbol_keeps_its_actual_date(us_cache, monkeypatch):
+    import technical_analysis as ta
+
+    _bars(['2024-06-27', '2024-06-28'], [85, 90]).to_csv(us_cache)
+    monkeypatch.setattr(ta, 'yf_history', lambda *a, **kw: pd.DataFrame())
+    q = pp.get_current_prices(['AAPL'])['AAPL']
+    assert (q['asof'], q['price']) == ('2024-06-28', 90)
+
+
+def test_future_cached_bar_does_not_reach_eod_or_history(us_cache):
+    _bars(['2024-07-01', '2024-07-02', '2024-07-03'], [91, 95, 105]).to_csv(us_cache)
+    before = us_cache.read_bytes()
+    history = {}
+    q = pp.get_current_prices(['AAPL'], history_out=history)['AAPL']
+    assert (q['asof'], q['price'], q['prev_close']) == ('2024-07-02', 95, 91)
+    assert list(history['AAPL']) == [91, 95]
+    assert us_cache.read_bytes() == before
+
+
+def test_manual_live_refresh_still_fetches_only_when_requested(us_cache, monkeypatch):
+    import portfolio_view as pv
+
+    _bars(['2024-07-01', '2024-07-02'], [90, 95]).to_csv(us_cache)
+    prices = iter((101, 102))
+    monkeypatch.setattr(pv.st, 'session_state', {})
+    monkeypatch.setattr(pp, '_yahoo_chart_result', lambda _: _chart(regularMarketPrice=next(prices)))
+    assert pv._load_prices(['AAPL'], live=False, force=False)[0]['AAPL']['price'] == 95
+    assert pv._load_prices(['AAPL'], live=True, force=True)[0]['AAPL']['price'] == 101
+    assert pv._load_prices(['AAPL'], live=True, force=False)[0]['AAPL']['price'] == 101
+    assert pv._load_prices(['AAPL'], live=True, force=True)[0]['AAPL']['price'] == 102
+
+
+@pytest.mark.parametrize('now,expected', [
+    ('2024-07-01 04:00', date(2024, 6, 28)),  # Monday pre-market, daylight saving
+    ('2024-07-03 13:20', None),               # NYSE early close: let the provider decide
+    ('2024-07-03 16:14', None),
+    ('2024-07-03 16:15', date(2024, 7, 3)),
+    ('2024-11-30 13:00', date(2024, 11, 29)),  # Saturday, standard time
+])
+def test_us_close_upper_bound(now, expected):
+    assert pp._latest_possible_close('us', _ny_epoch(now)) == expected
+
+
+@pytest.mark.parametrize('fetched,now,asof,reuse', [
+    ('2024-07-02 18:00', '2024-07-03 04:00', '2024-07-02', True),
+    ('2024-07-03 09:29', '2024-07-03 09:30', '2024-07-02', False),
+    ('2024-07-03 16:14', '2024-07-03 16:15', '2024-07-03', False),
+    ('2024-07-03 16:15', '2024-07-03 16:20', '2024-07-02', False),
+])
+def test_eod_session_reuse(monkeypatch, fetched, now, asof, reuse):
+    monkeypatch.setattr(pp, '_now_epoch', lambda: _ny_epoch(now))
+    assert pp.can_reuse_eod_prices({'AAPL': {'asof': asof}}, _ny_epoch(fetched)) is reuse
+
+
+def test_weekend_hours_do_not_extend_non_equity_cache(monkeypatch):
+    monkeypatch.setattr(pp, '_now_epoch', lambda: _ny_epoch('2024-06-29 12:00'))
+    assert not pp.can_reuse_eod_prices({'BTC-USD': {'asof': '2024-06-28'}},
+                                      _ny_epoch('2024-06-28 21:00'))
+
+
+def test_price_batch_crossing_settlement_reloads_on_next_render(monkeypatch):
+    import portfolio_view as pv
+
+    now = _ny_epoch('2024-07-03 16:14:59')
+    prices = iter((100, 105))
+
+    class Clock:
+        @staticmethod
+        def now():
+            return datetime.fromtimestamp(now)
+
+    def fetch(tickers, **kwargs):
+        nonlocal now
+        now = _ny_epoch('2024-07-03 16:15:01')
+        return {'AAPL': {'price': next(prices), 'asof': '2024-07-03'}}
+
+    monkeypatch.setattr(pv.st, 'session_state', {})
+    monkeypatch.setattr(pv, 'datetime', Clock)
+    monkeypatch.setattr(pp, '_now_epoch', lambda: now)
+    monkeypatch.setattr(pp, 'get_current_prices', fetch)
+    assert pv._load_prices(['AAPL'], live=False, force=False)[0]['AAPL']['price'] == 100
+    assert pv._load_prices(['AAPL'], live=False, force=False)[0]['AAPL']['price'] == 105
+    assert pv._load_prices(['AAPL'], live=False, force=False)[0]['AAPL']['price'] == 105

@@ -11,3 +11,19 @@ fileWatcherType = "auto"
 
 # Do not auto-open browser on startup.
 headless = true
+
+[theme]
+base = "dark"
+primaryColor = "#68D8C3"
+backgroundColor = "#10191F"
+secondaryBackgroundColor = "#19272F"
+textColor = "#EBF1F3"
+borderColor = "#34444C"
+dataframeHeaderBackgroundColor = "#21313A"
+baseRadius = "medium"
+buttonRadius = "0.5rem"
+chartCategoricalColors = ["#68D8C3", "#A5A9F6", "#E3B777", "#76AED4", "#D990AF", "#91B77A"]
+
+[theme.sidebar]
+backgroundColor = "#0D151B"
+secondaryBackgroundColor = "#1B2B34"

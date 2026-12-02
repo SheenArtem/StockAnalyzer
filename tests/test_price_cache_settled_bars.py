@@ -184,7 +184,7 @@ def intraday_env(monkeypatch):
         # 資料源回「昨天的真收盤」+「今天的盤中未完成 bar」
         return _bar_df([str(yday), str(today)], close=77.0, vol=123)
 
-    monkeypatch.setattr(ta.yf, 'download', fake_download)
+    monkeypatch.setattr(ta, 'yf_history', fake_download)
     return fake, captured, today, yday
 
 
@@ -233,7 +233,7 @@ def test_stale_unsettled_row_in_cache_gets_purged(monkeypatch):
     cached = _bar_df([str(yday), str(today)], close=50.0, vol=9999)
     fake = _FakeCM(cached, pd.Timestamp(today))
     monkeypatch.setattr('cache_manager.CacheManager', lambda: fake)
-    monkeypatch.setattr(ta.yf, 'download',
+    monkeypatch.setattr(ta, 'yf_history',
                         lambda *a, **k: _bar_df([str(today)], close=61.0, vol=222))
 
     ta.load_and_resample('MSFU')

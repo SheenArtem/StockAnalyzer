@@ -3,7 +3,7 @@
 
 全部複用既有 fetcher，不自寫每日線：
   現價 get_current_prices(tickers, live):
-    - 預設 (live=False)：load_and_resample disk cache 的最後收盤 + 前收（TW/US 通吃，秒級、零外呼）
+    - 預設 (live=False)：load_and_resample 的最後日線收盤 + 前收，缺資料時仍可更新。
     - live=True 台股盤中：mis.twse ex_ch 批次（≤50/請求，一個投組 1~2 請求；真即時 tick）
     - live=True 美股：Yahoo v8 chart 逐檔（range=1d + interval=1m + includePrePost）。
         常規盤實測延遲數秒（近即時，非早年那句「15 分鐘延遲」）；盤前/盤後最新價取
@@ -16,12 +16,15 @@
 """
 import logging
 import time
+from datetime import datetime, time as market_time, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 
 import mis_twse_client
+from cache_manager import INTRADAY_CACHE_TTL
 from portfolio_store import detect_market, normalize_ticker
-from technical_analysis import load_and_resample
+from technical_analysis import is_bar_settled, load_and_resample
 
 logger = logging.getLogger(__name__)
 
@@ -232,31 +235,80 @@ def get_tw_quotes(tickers: list) -> dict:
 #  EOD（預設）：load_and_resample disk cache 的最後收盤 + 前收
 # ====================================================================
 
-def _eod_quote(ticker: str) -> dict:
+_MARKET_OPEN = {'us': ('America/New_York', market_time(9, 30)),
+                'tw': ('Asia/Taipei', market_time(9))}
+
+
+def _latest_possible_close(market, epoch):
+    """最近可能已經收盤的平日。常規交易與結算期間回 None，讓原路徑處理提早收盤等情況。"""
+    tz_name, opens = _MARKET_OPEN[market]
     try:
-        _name, df, _week, meta = load_and_resample(ticker)
+        now = datetime.fromtimestamp(epoch, ZoneInfo(tz_name))
+    except ZoneInfoNotFoundError:
+        return None
+    day = now.date()
+    if day.weekday() < 5 and now.time() >= opens:
+        return day if is_bar_settled(day, market, now=now) else None
+    day -= timedelta(days=1)
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    return day  # 若該平日剛好休市，舊日期不會命中，仍由行情來源確認。
+
+
+def can_reuse_eod_prices(prices, fetched_epoch):
+    """同一已收盤場次可沿用；盤中與缺價每五分鐘可重試，時間格與收盤／結算邊界對齊。"""
+    now = _now_epoch()
+    if int(fetched_epoch) // INTRADAY_CACHE_TTL == int(now) // INTRADAY_CACHE_TTL:
+        return True
+    for ticker, quote in prices.items():
+        market = detect_market(ticker)
+        if market == 'us' and not _regular_us_symbol(ticker):
+            return False
+        day = _latest_possible_close(market, now)
+        if (day is None or quote.get('asof') != day.isoformat()
+                or _latest_possible_close(market, fetched_epoch) != day):
+            return False
+    return True
+
+
+def _regular_us_symbol(ticker):
+    # Yahoo 的特殊代號也含外國交易所、期貨與全天候資產，這些不共用紐約股票時段。
+    return ticker.isascii() and ticker.isalpha()
+
+
+def _eod_quote(ticker: str, history_out=None) -> dict:
+    latest = _latest_possible_close('us', _now_epoch()) if _regular_us_symbol(ticker) else None
+    try:
+        _name, df, _week, meta = load_and_resample(ticker, latest_possible_session=latest)
     except Exception as e:
         logger.warning("EOD load_and_resample %s failed: %s", ticker, e)
         return _empty_quote(ticker)
     if df is None or getattr(df, 'empty', True) or 'Close' not in df.columns:
         return _empty_quote(ticker)
     close = df['Close'].dropna()
+    if latest is not None and len(close) and close.index.max().date() > latest:
+        # 舊檔若有未開盤的日期，僅於顯示時排除，不改磁碟資料。
+        close = close[close.index.date <= latest]
     if len(close) == 0:
         return _empty_quote(ticker)
+    if history_out is not None:
+        history_out[ticker] = close
     price = float(close.iloc[-1])
     prev = float(close.iloc[-2]) if len(close) >= 2 else None
     name = None
     if isinstance(meta, dict):
         name = meta.get('name') or meta.get('longName')
+    market = detect_market(ticker)
+    asof = close.index[-1].date()
     return {
         'price': price,
         'prev_close': prev,
         'change_pct': _pct(price, prev),
-        'currency': 'TWD' if detect_market(ticker) == 'tw' else 'USD',
+        'currency': 'TWD' if market == 'tw' else 'USD',
         'source': 'eod',
-        'market_state': 'CLOSED',
+        'market_state': 'CLOSED' if is_bar_settled(asof, market) else 'UNSETTLED',
         'name': name,
-        'asof': close.index[-1].strftime('%Y-%m-%d') if len(close) else None,
+        'asof': asof.isoformat(),
     }
 
 
@@ -264,10 +316,10 @@ def _eod_quote(ticker: str) -> dict:
 #  對外：orchestration
 # ====================================================================
 
-def get_current_prices(tickers, live: bool = False) -> dict:
+def get_current_prices(tickers, live: bool = False, *, history_out=None) -> dict:
     """投組現價。回 {ticker: quote_dict}。
 
-    live=False（預設）：全部走 EOD（秒級、零外呼、TW/US 通吃）。
+    live=False（預設）：全部走日線。可用 history_out 接收同一次載入的收盤序列供 YTD 使用。
     live=True：台股盤中走 mis.twse 批次、美股走 Yahoo v8 chart 逐檔（含盤前/盤後）；
                live 抓不到的個別代號自動 fallback 到該檔 EOD。
     """
@@ -292,7 +344,7 @@ def get_current_prices(tickers, live: bool = False) -> dict:
     # 未 live 或 live 沒抓到的 -> EOD 補齊
     for t in tickers:
         if t not in result or result[t].get('price') is None:
-            result[t] = _eod_quote(t)
+            result[t] = _eod_quote(t, history_out)
     return result
 
 

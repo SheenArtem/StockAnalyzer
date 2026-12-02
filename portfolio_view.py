@@ -10,7 +10,8 @@ Yahoo v8 / load_and_resample）。本檔只負責 Streamlit UI 與 session_state
 配色依台股慣例（memory feedback_report_color_convention）：紅=漲/正、綠=跌/負。
 """
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timezone
+from html import escape
 
 import numpy as np
 import pandas as pd
@@ -19,6 +20,7 @@ import streamlit as st
 import mis_twse_client
 import portfolio_pricing as pp
 import portfolio_store as ps
+from workspace_ui import distinct_labels, section_nav
 
 logger = logging.getLogger(__name__)
 
@@ -76,10 +78,15 @@ def _load_prices(tickers, live, force):
     key = (tuple(sorted(set(tickers))), bool(live))
     cache = st.session_state.get('_pf_price_cache')
     if not force and cache and cache.get('key') == key:
-        return cache['prices'], cache['ts']
-    prices = pp.get_current_prices(list(tickers), live=live) if tickers else {}
+        started = cache.get('started')
+        if live or (started is not None and pp.can_reuse_eod_prices(cache['prices'], started)):
+            return cache['prices'], cache['ts']
+    started = datetime.now().timestamp()
+    history = {}
+    prices = pp.get_current_prices(tickers, live=live, history_out=history) if tickers else {}
+    st.session_state.setdefault('_pf_history', {}).update(history)
     ts = datetime.now()
-    st.session_state['_pf_price_cache'] = {'key': key, 'prices': prices, 'ts': ts}
+    st.session_state['_pf_price_cache'] = {'key': key, 'prices': prices, 'ts': ts, 'started': started}
     return prices, ts
 
 
@@ -229,27 +236,73 @@ def _edit_txn_dialog(txn):
 #  彙總 metrics + 持股表
 # ====================================================================
 
-def _render_summary(by_market, day_pnl_by_market):
-    cols = st.columns(len(by_market)) if by_market else []
-    for col, (mkt, s) in zip(cols, by_market.items()):
-        with col:
-            st.markdown(f"##### {_MARKET_LABEL.get(mkt, mkt)}")
-            mv = s['market_value']
-            cost = s['cost']
-            unreal = s['unrealized_pnl']
-            ret = s['return_pct']
-            m1, m2, m3 = st.columns(3)
-            m1.metric("總市值", f"{mv:,.2f}")
-            m2.metric("總成本", f"{cost:,.2f}")
-            m3.metric("未實現損益", f"{unreal:+,.2f}",
-                      delta=(f"{ret:+.2%}" if ret is not None else None),
-                      delta_color='inverse')  # 台股慣例紅漲
-            m4, m5, _ = st.columns(3)
-            day = day_pnl_by_market.get(mkt)
-            m4.metric("當日損益", f"{day:+,.2f}" if day is not None else "—")
-            m5.metric("已實現損益", f"{s['realized_pnl']:+,.2f}")
-            if s['has_missing_price']:
-                st.caption("⚠️ 部分持股缺現價，市值/損益未計入該檔")
+def _render_allocation(positions):
+    """依同一市場的持股市值畫出前三大部位，其餘合併。只用完整行情。"""
+    if not positions or any(r['market_value'] is None for r in positions):
+        return
+    ranked = sorted(((r['ticker'], r['market_value']) for r in positions),
+                    key=lambda item: item[1], reverse=True)
+    total = sum(value for _, value in ranked)
+    if total <= 0:
+        return
+    slices = ranked[:3]
+    if len(ranked) > 3:
+        slices.append(('其他', sum(value for _, value in ranked[3:])))
+    bars, legend = [], []
+    for i, (ticker, value) in enumerate(slices):
+        weight = value / total
+        bars.append(f'<span class="sp-weight-{i}" style="flex:{weight:.8f}"></span>')
+        legend.append(f'<span><i aria-hidden="true" class="sp-weight-{i}"></i>'
+                      f'{escape(ticker)} {weight:.1%}</span>')
+    st.html('<figure class="sp-allocation"><figcaption>持股市值占比</figcaption>'
+            f'<div class="sp-allocation-track" aria-hidden="true">{"".join(bars)}</div>'
+            f'<div class="sp-allocation-key">{"".join(legend)}</div></figure>')
+
+
+def _render_summary(by_market, day_pnl_by_market, valued, quotes):
+    markets = [m for m in ('tw', 'us') if m in by_market]
+    with st.container(key='pf_cards'):
+        cards = st.columns(len(markets))
+        for card, market in zip(cards, markets):
+            s = by_market[market]
+            positions = [r for r in valued if r['market'] == market]
+            name, currency = ('台股', 'TWD') if market == 'tw' else ('美股', 'USD')
+            with card, st.container(key=f'pf_card_{market}'):
+                st.html(f'<div class="sp-market-label"><strong>{name}</strong>'
+                        f'<span class="sp-currency">{currency}</span>'
+                        f'<span class="sp-position-count">{len(positions)} 檔持股</span></div>')
+                complete = not s['has_missing_price']
+                st.metric('總市值', _fmt_money(s['market_value']) if complete else '—')
+                cost, profit = st.columns(2)
+                cost.metric('總成本', _fmt_money(s['cost']))
+                ret = s['return_pct']
+                profit.metric('未實現損益', _fmt_money_signed(s['unrealized_pnl']) if complete else '—',
+                              delta=f'{ret:+.2%}' if complete and ret is not None else None,
+                              delta_color='inverse')
+                day, realized = st.columns(2)
+                day.metric('當日損益', _fmt_money_signed(day_pnl_by_market.get(market)))
+                realized.metric('已實現損益', _fmt_money_signed(s['realized_pnl']))
+                if not complete:
+                    missing = '、'.join(r['ticker'] for r in positions if r['market_value'] is None)
+                    st.caption(f'缺少現價：{missing}。行情齊全後顯示市值、未實現損益與權重。')
+                elif positions and day_pnl_by_market.get(market) is None:
+                    st.caption('部分持股缺少前收盤價，無法計算完整當日損益。')
+                _render_allocation(positions)
+                market_quotes = [quotes.get(r['ticker'], {}) for r in positions]
+                dates = sorted({q['asof'] for q in market_quotes if q.get('source') == 'eod' and q.get('asof')})
+                if dates:
+                    span = dates[0] if dates[0] == dates[-1] else f'{dates[0]} ～ {dates[-1]}'
+                    note = '（含尚未定案的日線）' if any(q.get('market_state') == 'UNSETTLED' for q in market_quotes) else ''
+                    st.caption(f'日線資料日期 {span}{note}')
+
+
+def _quote_time(quote):
+    asof = quote.get('asof')
+    if not asof:
+        return '—'
+    if isinstance(asof, (int, float)):
+        return datetime.fromtimestamp(asof, tz=timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+    return f'{asof} 台北' if quote.get('source') == 'mis.twse' else str(asof)
 
 
 def _holding_days(entry_date, as_of):
@@ -265,8 +318,8 @@ def _holding_days(entry_date, as_of):
 def _holdings_table(valued, quotes, market, ytd_map):
     rows = []
     today = date.today()
-    total_mv = sum(r['market_value'] for r in valued
-                   if r['market'] == market and r['market_value'] is not None) or 0.0
+    market_values = [r['market_value'] for r in valued if r['market'] == market]
+    total_mv = sum(market_values) if None not in market_values else 0.0
     for r in valued:
         if r['market'] != market:
             continue
@@ -285,6 +338,8 @@ def _holdings_table(valued, quotes, market, ytd_map):
             '市值': mv,
             '未實現損益': r['unrealized_pnl'],
             '股數': r['shares'],
+            '行情時間': _quote_time(q),
+            '報價來源': q.get('source') or '—',
         })
     if not rows:
         return
@@ -294,7 +349,7 @@ def _holdings_table(valued, quotes, market, ytd_map):
                     '當日%': '{:+.2%}', '市值': _fmt_money, '未實現損益': _fmt_money_signed,
                     'YTD%': '{:+.2%}', '總報酬率%': '{:+.2%}', '權重%': '{:.1%}'}, na_rep='—')
            .map(_color_signed, subset=['當日%', '未實現損益', 'YTD%', '總報酬率%']))
-    st.dataframe(sty, hide_index=True, use_container_width=True)
+    st.dataframe(sty, hide_index=True, width='stretch')
 
 
 def _closed_table(closed_rows):
@@ -313,7 +368,7 @@ def _closed_table(closed_rows):
            .format({'股數': _fmt_shares, '買均價': '{:,.2f}', '賣均價': '{:,.2f}',
                     '已實現損益': _fmt_money_signed, '報酬率%': '{:+.2%}'}, na_rep='—')
            .map(_color_signed, subset=['已實現損益', '報酬率%']))
-    st.dataframe(sty, hide_index=True, use_container_width=True)
+    st.dataframe(sty, hide_index=True, width='stretch')
 
 
 # ====================================================================
@@ -321,7 +376,7 @@ def _closed_table(closed_rows):
 # ====================================================================
 
 def _render_history(txns):
-    st.markdown("#### 📜 交易紀錄")
+    st.subheader("交易明細")
     if not txns:
         st.caption("（還沒有交易紀錄，點上方「新增交易」開始）")
         return
@@ -340,21 +395,33 @@ def _render_history(txns):
     st.dataframe(
         disp.style.format({'股數': _fmt_shares, '成交價': _fmt_price_raw,
                            '手續費': _fmt_money, '交易稅': _fmt_money}),
-        hide_index=True, use_container_width=True)
+        hide_index=True, width='stretch')
 
     # 刪除單筆（明確選取，低風險）
     labels = {t['id']: f"{t['date']}  {t['ticker']}  "
                        f"{'買' if t['action'] == 'buy' else '賣'} "
                        f"{t['shares']:g} @ {t['price']:g}"
               for t in ordered}
-    c1, c2, c3 = st.columns([3, 1, 1])
+    labels = distinct_labels(labels)
+    c1, c2, c3 = st.columns([3, 1, 1], vertical_alignment="bottom")
     sel = c1.selectbox("選擇交易", options=list(labels), index=None,
                        format_func=lambda i: labels[i],
-                       placeholder="選一筆交易編輯 / 刪除…", label_visibility='collapsed')
-    if c2.button("✏️ 編輯", disabled=(sel is None), use_container_width=True):
+                       placeholder="選一筆交易編輯 / 刪除…", key='pf_trade_id')
+    if c2.button("編輯", icon=":material/edit:", key="pf_edit", disabled=(sel is None), width='stretch'):
         _edit_txn_dialog(next(t for t in ordered if t['id'] == sel))
-    if c3.button("🗑 刪除", disabled=(sel is None), use_container_width=True):
-        ps.delete_transaction(sel)
+    if c3.button("刪除", icon=":material/delete:", key='pf_delete', disabled=(sel is None), width='stretch'):
+        _delete_txn_dialog(sel, labels[sel])
+
+
+@st.dialog("刪除交易")
+def _delete_txn_dialog(txn_id, label):
+    st.write(label)
+    st.caption("刪除後會重新計算持股與損益。")
+    cancel, confirm = st.columns(2)
+    if cancel.button("取消", key="pf_delete_cancel", width="stretch"):
+        st.rerun()
+    if confirm.button("確認刪除", key="pf_delete_confirm", type="primary", width="stretch"):
+        ps.delete_transaction(txn_id)
         st.session_state.pop('_pf_price_cache', None)
         st.session_state.pop('_pf_history', None)
         st.rerun()
@@ -371,13 +438,30 @@ def _render_performance(txns):
     bench_syms = [_BENCHMARK[m][0] for m in markets_present]
     history = _load_history(all_tickers + bench_syms)   # 併抓 benchmark；內含 spinner
     year = date.today().year
-    shown = False
     for mkt in markets_present:
-        nav_df = ps.build_nav_series(txns, history, mkt)
-        if nav_df.empty or len(nav_df) < 2:
-            continue
-        shown = True
+        bench_sym, bench_name = _BENCHMARK[mkt]
+        bench = ps.nav_close_prices(history.get(bench_sym)).dropna()
+        nav_df = ps.build_nav_series(txns, history, mkt, market_dates=bench.index)
         st.markdown(f"##### {_MARKET_LABEL[mkt]}")
+        missing = nav_df.attrs.get('missing_prices')
+        if missing:
+            details = '、'.join(f'{tk}（{missing[tk]}）' for tk in sorted(missing))
+            st.warning(f"缺少估值所需的歷史收盤價，暫停顯示{_MARKET_LABEL[mkt]}績效。"
+                       f"各檔首個缺價日為 {details}。補齊後可按「更新績效曲線」。")
+            continue
+        if len(nav_df) < 2:
+            st.caption("需至少兩個可估值的交易日才能顯示績效。")
+            continue
+        start, end = nav_df.index[0], nav_df.index[-1]
+        period_notes = [f"績效期間 {start:%Y-%m-%d} 至 {end:%Y-%m-%d}"]
+        pending = sorted({t['ticker'] for t in txns if pd.Timestamp(t['date']) > end
+                          and (t.get('market') or ps.detect_market(t['ticker'])) == mkt})
+        if pending:
+            period_notes.append(f"截止日之後的交易待行情更新後計入（{'、'.join(pending)}）")
+        carried = nav_df.attrs.get('carried_price_days', 0)
+        if carried:
+            period_notes.append(f"其中 {carried} 個估值日有持股沿用前次收盤，該段日報酬為估算值")
+        st.caption('。'.join(period_notes))
         base = ps.ytd_baseline(nav_df['nav'], year)
         ytd = (nav_df['nav'].iloc[-1] / base - 1.0) if base else None
         m = _portfolio_metrics(nav_df)
@@ -403,24 +487,18 @@ def _render_performance(txns):
                        "（交易日 < 6，年化/Sharpe 從略）")
 
         # 投組 NAV vs benchmark（皆正規化到起點 1.0）
-        bench_sym, bench_name = _BENCHMARK[mkt]
         chart_df = pd.DataFrame({'投組': nav_df['nav']})
         b_total = None
-        bser = history.get(bench_sym)
-        if bser is not None and len(bser):
-            b = bser.reindex(nav_df.index, method='ffill').bfill()
-            if b.notna().any() and b.iloc[0]:
-                chart_df[bench_name] = b / b.iloc[0]
-                b_total = float(b.iloc[-1] / b.iloc[0] - 1.0)
+        if not bench.empty and bench.index[0] <= start and end <= bench.index[-1]:
+            b = bench.reindex(nav_df.index, method='ffill')
+            chart_df[bench_name] = b / b.iloc[0]
+            b_total = float(b.iloc[-1] / b.iloc[0] - 1.0)
         st.line_chart(chart_df, height=240)
         if b_total is not None:
             p_total = float(nav_df['nav'].iloc[-1] - 1.0)
             st.caption(f"同期 {bench_name}：{b_total:+.2%} · 投組超額報酬 (alpha)：{p_total - b_total:+.2%}")
         else:
-            st.caption(f"（{bench_name} 同期資料抓取失敗，僅顯示投組曲線）")
-
-    if not shown:
-        st.caption("尚無足夠歷史可繪製淨值曲線（需至少 2 個交易日）。")
+            st.caption(f"僅顯示投組曲線，{bench_name} 缺少涵蓋此期間的行情。")
 
 
 # ====================================================================
@@ -428,43 +506,59 @@ def _render_performance(txns):
 # ====================================================================
 
 def render_portfolio():
-    st.subheader("💼 投資組合")
+    with st.container(horizontal=True, vertical_alignment='center', key='pf_header'):
+        st.title("投資組合", width='content')
+        if st.button("新增交易", icon=":material/add:", key='pf_add', type='primary'):
+            _add_txn_dialog()
 
-    # ---- 頂部：新增交易 / 更新即時價 ----
-    c1, c2, c3 = st.columns([1.2, 1.2, 4])
-    if c1.button("➕ 新增交易", use_container_width=True):
-        _add_txn_dialog()
-    tw_hours = mis_twse_client.is_tw_trading_hours()
-    if c2.button("🔄 更新即時價", use_container_width=True,
-                 help="台股盤中抓 mis.twse 即時、美股抓 Yahoo v8（近即時，含盤前/盤後）；"
-                      "非交易時段台股用最近收盤"):
-        st.session_state['_pf_live'] = True
-        st.session_state['_pf_force_price'] = True
-        st.rerun()
-
-    # ---- 讀交易（毀損 fail-loud）----
     try:
         txns = ps.load_transactions()
     except ValueError as e:
         st.error(f"交易紀錄檔讀取失敗：{e}")
         return
-
     if not txns:
-        st.info("點「➕ 新增交易」建立第一筆交易紀錄。系統會自動推導持股、"
-                "以即時/收盤價顯示損益與績效。")
+        with st.container(border=True):
+            st.subheader("建立第一筆持股")
+            st.write("按「新增交易」輸入股票代號、股數與成交價，即可開始追蹤持股與損益。")
         return
 
-    # ---- 推導持股（賣超 fail-loud，仍顯示交易讓使用者修正）----
+    section = section_nav("投資組合檢視", ["持倉概覽", "績效分析", "交易紀錄"], key='pf_section')
     try:
         holdings = ps.derive_holdings(txns)
     except ValueError as e:
         st.error(f"持股推導失敗：{e}")
-        st.caption("請到下方交易紀錄刪除或修正有問題的交易。")
+        st.caption("請從下方交易明細選擇一筆交易，編輯或刪除有問題的紀錄。")
         _render_history(txns)
+        return
+
+    if section == '交易紀錄':
+        _render_history(txns)
+        closed = ps.closed_positions(txns)
+        if closed:
+            st.subheader(f"已清倉損益 · {len(closed)} 筆")
+            for market in ('tw', 'us'):
+                rows = [r for r in closed if r['market'] == market]
+                if rows:
+                    st.markdown(f"**{_MARKET_LABEL[market]}**")
+                    _closed_table(rows)
+        return
+
+    if section == '績效分析':
+        with st.container(horizontal=True, vertical_alignment='center'):
+            st.subheader("時間加權報酬", width='content')
+            if st.button("更新績效曲線", icon=":material/refresh:", key='pf_refresh_history'):
+                st.session_state.pop('_pf_history', None)
+        _render_performance(txns)
         return
 
     open_pos = ps.open_positions(holdings)
     open_tickers = [r['ticker'] for r in open_pos]
+    with st.container(horizontal=True, vertical_alignment='center', key='pf_overview_bar'):
+        st.subheader("市場總覽", width='content')
+        if open_tickers and st.button("更新即時價", icon=":material/refresh:", key='pf_refresh_quotes',
+                                      help="台股盤中更新即時報價，美股更新近即時報價。"):
+            st.session_state['_pf_live'] = True
+            st.session_state['_pf_force_price'] = True
 
     # ---- 報價（session 快取）----
     live = st.session_state.get('_pf_live', False)
@@ -472,72 +566,43 @@ def render_portfolio():
     quotes, price_ts = _load_prices(open_tickers, live=live, force=force)
     price_map = {t: q['price'] for t, q in quotes.items() if q.get('price') is not None}
 
-    # 報價來源說明
-    srcs = {q.get('source') for q in quotes.values()}
-    mode_txt = ("即時（台股 mis.twse / 美股 Yahoo v8 近即時）" if live else "最近收盤（EOD）")
-    live_note = "" if tw_hours or not live else "（台股非交易時段，顯示最近收盤）"
-    st.caption(f"報價：{mode_txt}{live_note} · 來源 {', '.join(sorted(s for s in srcs if s))} "
-               f"· 更新 {price_ts.strftime('%H:%M:%S')}")
-
-    # ---- 彙總 + 當日損益 ----
     by_market, valued = ps.summarize(holdings, price_map)
     day_pnl_by_market = {}
-    for r in valued:
-        q = quotes.get(r['ticker'], {})
-        prev = q.get('prev_close')
-        if r['current_price'] is not None and prev not in (None, 0):
-            day_pnl_by_market[r['market']] = day_pnl_by_market.get(r['market'], 0.0) \
-                + r['shares'] * (r['current_price'] - prev)
+    for market in by_market:
+        positions = [r for r in valued if r['market'] == market]
+        if positions and all(r['current_price'] is not None
+                             and quotes.get(r['ticker'], {}).get('prev_close') not in (None, 0)
+                             for r in positions):
+            day_pnl_by_market[market] = sum(
+                r['shares'] * (r['current_price'] - quotes[r['ticker']]['prev_close'])
+                for r in positions)
+
+    _render_summary(by_market, day_pnl_by_market, valued, quotes)
+    if not open_pos:
+        st.info("持股已全數出清。可在「交易紀錄」查看歷次出場的已實現損益。")
+        return
+
+    sources = ', '.join(sorted({q['source'] for q in quotes.values() if q.get('source')}))
+    mode = '即時報價' if live else '最近日線報價'
+    details = [mode, f'來源 {sources or "—"}', f'讀取 {price_ts:%Y-%m-%d %H:%M:%S}']
+    if live and not mis_twse_client.is_tw_trading_hours() and any(r['market'] == 'tw' for r in valued):
+        details.append("台股非交易時段，顯示最近收盤")
+    st.caption(" · ".join(details))
 
     # ---- YTD%（個人今年報酬：今年建倉從建倉均價起算、跨年持有從今年 1/1 起算）----
     # 只有跨年持股才需個股歷史 -> 全今年建倉的投組主頁不必載歷史（維持秒開）。
     _yr = date.today().year
     ytd_map = {}
-    if open_pos:
-        _cross_year = [p['ticker'] for p in open_pos
-                       if not p.get('entry_date') or p['entry_date'][:4] < str(_yr)]
-        _hist = _load_history(_cross_year) if _cross_year else {}
-        for p in open_pos:
-            ytd_map[p['ticker']] = ps.position_ytd(
-                p.get('entry_date'), p['avg_cost'], price_map.get(p['ticker']),
-                _hist.get(p['ticker']), _yr)
+    _cross_year = [p['ticker'] for p in open_pos
+                   if not p.get('entry_date') or p['entry_date'][:4] < str(_yr)]
+    _hist = _load_history(_cross_year) if _cross_year else {}
+    for p in open_pos:
+        ytd_map[p['ticker']] = ps.position_ytd(
+            p.get('entry_date'), p['avg_cost'], price_map.get(p['ticker']),
+            _hist.get(p['ticker']), _yr)
 
-    if open_pos:
-        _render_summary(by_market, day_pnl_by_market)
-        st.markdown("---")
-        # ---- 分市場持股表 ----
-        for mkt in ('tw', 'us'):
-            if any(r['market'] == mkt for r in valued):
-                st.markdown(f"#### {_MARKET_LABEL[mkt]}")
-                _holdings_table(valued, quotes, mkt, ytd_map)
-    else:
-        st.info("目前無未平倉持股（已全數出場）。下方為交易紀錄與已實現損益。")
-        # 已實現損益彙總
-        rl = {m: s['realized_pnl'] for m, s in by_market.items()}
-        if rl:
-            cols = st.columns(len(rl))
-            for col, (m, v) in zip(cols, rl.items()):
-                col.metric(f"{_MARKET_LABEL.get(m, m)} 已實現損益", f"{v:+,.2f}")
-
-    # ---- 已清倉損益（已實現 round-trip 明細）----
-    closed = ps.closed_positions(txns)
-    if closed:
-        st.markdown("---")
-        st.markdown(f"#### 📕 已清倉損益（已實現 · {len(closed)} 筆）")
-        for mkt in ('tw', 'us'):
-            mkt_closed = [c for c in closed if c['market'] == mkt]
-            if mkt_closed:
-                st.markdown(f"##### {_MARKET_LABEL[mkt]}")
-                _closed_table(mkt_closed)
-
-    # ---- 績效 / 淨值曲線（按鈕觸發，避免歷史回補拖慢主頁）----
-    st.markdown("---")
-    if st.button("📈 載入 / 更新績效曲線 (TWR)"):
-        st.session_state['_pf_show_perf'] = True
-        st.session_state.pop('_pf_history', None)
-        st.rerun()
-    if st.session_state.get('_pf_show_perf'):
-        _render_performance(txns)
-
-    st.markdown("---")
-    _render_history(txns)
+    st.subheader("持股明細")
+    for market in ('tw', 'us'):
+        if any(r['market'] == market for r in valued):
+            st.markdown(f"**{_MARKET_LABEL[market]}**")
+            _holdings_table(valued, quotes, market, ytd_map)
