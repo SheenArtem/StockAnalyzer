@@ -60,7 +60,8 @@ AGG_PATH.parent.mkdir(parents=True, exist_ok=True)
 ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
 NEW_NEWS_DIR.mkdir(parents=True, exist_ok=True)
 NEWS_TTL_DAYS = 30  # legacy parquet 仍 30 天 TTL；archive 永久不 trim
-EXTRACT_VERSION = 4  # v4 (2026-05-02): 加 material_event_type 欄 (Phase 1 #6 重大事件)
+EXTRACT_VERSION = 5  # v5: 個股事件和目標價依當事股票歸屬，保留原幣別
+                     # v4 (2026-05-02): 加 material_event_type 欄 (Phase 1 #6 重大事件)
                      # v3 (2026-05-02): 加 target_prices_json (Phase 1 #3 券商目標價)
                      # v2 (2026-05-01): forward_eps_change / forward_revenue_guidance /
                      #                  forward_gross_margin / key_capacity_event / q_period
@@ -576,6 +577,7 @@ def build_extraction_prompt(articles: list[dict]) -> str:
 - **禁止**從題材推測（沒明確提到展望方向就 null，不要瞎猜）
 
 #### individual 額外（Phase 1 #6 重大事件，文章涉及併購/減資/訴訟/庫藏/裁罰時才填）
+- material_event_tickers: 文章明確提到的事件當事公司代號清單，排除只做同業比較或背景提及的股票；無當事公司填 []。
 - material_event_type: str，重大事件類型（**只填 6 類之一或 ""**）
   - "merger": 併購 / 收購 / 換股
   - "buyback": 庫藏股 / 股票回購
@@ -589,7 +591,8 @@ def build_extraction_prompt(articles: list[dict]) -> str:
 
 #### individual 額外（Phase 1 #3 券商目標價，文章涉及分析師升降評時才填）
 - target_prices: list[dict]，文章提到的券商目標價清單
-  - 每筆 dict: {{"broker": str, "price": float, "rating": str}}
+  - 每筆 dict: {{"broker": str, "price": float, "rating": str, "ticker": str, "currency": str}}
+  - ticker: 被評等股票代號；currency: 原目標價的幣別（TWD 或 USD；不能辨識填 ""）
   - broker: 券商名稱（中文）「凱基/富邦/美林/摩根/野村/瑞銀/...」
   - price: 目標價數字（純數字, e.g. 1500.0, **單位元/USD 看文章上下文，不要轉換**）
   - rating: 「買進/Buy/加碼/Outperform/中立/Hold/減碼/Underperform/賣出/Sell」或 ""
@@ -735,6 +738,49 @@ def parse_json_response(output: str) -> list[dict] | None:
     return None
 
 
+def merge_extracted_batch(batch, extracted):
+    """Keep original article identity and map the classified fields by batch-local ID."""
+    merged = []
+    # Map id (1..N) back to article
+    for local_i, a in enumerate(batch, 1):
+        match = next((e for e in extracted
+                      if e.get('id') in (local_i, str(local_i),
+                                         f'Article {local_i}')), None)
+        if not match:
+            continue
+        merged.append({
+            **a,
+            'article_type': match.get('article_type', 'individual'),
+            'themes': match.get('themes', []),
+            'tickers': match.get('tickers', []),
+            'sector_tag': match.get('sector_tag', ''),
+            'macro_topic': match.get('macro_topic', ''),
+            'sentiment': match.get('sentiment', 0.0),
+            'tone': match.get('tone', 'neutral'),
+            'confidence': match.get('confidence', 0),
+            'forward_eps_change': match.get('forward_eps_change', '') or '',
+            'forward_revenue_guidance': match.get('forward_revenue_guidance', '') or '',
+            'forward_gross_margin': match.get('forward_gross_margin', '') or '',
+            'key_capacity_event': match.get('key_capacity_event', '') or '',
+            'q_period': match.get('q_period', '') or '',
+            'target_prices': match.get('target_prices', []) or [],
+            'material_event_type': match.get('material_event_type', '') or '',
+            'material_event_tickers': match.get('material_event_tickers'),
+        })
+    return merged
+
+
+def material_event_subjects(article):
+    """Use named participants; older single-stock articles have one unambiguous subject."""
+    tickers = [str(t) for t in (article.get('tickers') or []) if t]
+    subjects = article.get('material_event_tickers')
+    if subjects is None:
+        return tickers if len(set(tickers)) == 1 else []
+    if not isinstance(subjects, list):
+        return []
+    return [str(t) for t in subjects if str(t) in tickers]
+
+
 def _build_rows(merged: list[dict]) -> list[dict]:
     """Expand merged articles into archive rows (Phase 0 Commit 3: 4-class).
 
@@ -760,6 +806,10 @@ def _build_rows(merged: list[dict]) -> list[dict]:
         date_str = str(a.get('date', ''))
         event_id = compute_event_id(title_hash, date_str)
 
+        if article_type not in {'individual', 'sector', 'macro', 'price_only'}:
+            logger.warning("Unknown article_type=%r, fallback to individual", article_type)
+            article_type = 'individual'
+
         # 共通 base row template
         base = {
             'date': a.get('date'),
@@ -784,50 +834,29 @@ def _build_rows(merged: list[dict]) -> list[dict]:
             'forward_gross_margin': str(a.get('forward_gross_margin', '') or ''),
             'key_capacity_event': str(a.get('key_capacity_event', '') or ''),
             'q_period': str(a.get('q_period', '') or ''),
-            # Phase 1 #3 (v3): 券商目標價 list 存 JSON string ('[]' = 沒抽到)
-            'target_prices_json': json.dumps(
-                a.get('target_prices') or [], ensure_ascii=False),
-            # Phase 1 #6 (v4): 重大事件類型 ('' = 不是重大事件)
-            'material_event_type': str(a.get('material_event_type', '') or ''),
+            'target_prices_json': '[]',
+            'material_event_type': '',
         }
 
-        if article_type == 'individual':
-            themes = a.get('themes') or []
-            tickers = a.get('tickers') or []
-            if not themes:
-                # individual 但 LLM 沒抽到 theme → degrade to price_only
-                rows.append({**base, 'ticker': '', 'theme': '',
-                             'article_type': 'price_only'})
-                continue
-            if not tickers:
-                tickers = ['']
-            for t in tickers:
-                for th in themes:
-                    rows.append({**base, 'ticker': str(t), 'theme': str(th)})
-
-        elif article_type == 'sector':
+        if article_type != 'individual':
             rows.append({**base, 'ticker': '', 'theme': ''})
+            continue
 
-        elif article_type == 'macro':
-            rows.append({**base, 'ticker': '', 'theme': ''})
+        themes = a.get('themes') or []
+        if not themes:
+            rows.append({**base, 'ticker': '', 'theme': '', 'article_type': 'price_only'})
+            continue
 
-        elif article_type == 'price_only':
-            rows.append({**base, 'ticker': '', 'theme': ''})
-
-        else:
-            # Unknown article_type, fallback to individual extraction with warning
-            logger.warning("Unknown article_type=%r, fallback to individual",
-                           article_type)
-            themes = a.get('themes') or []
-            if not themes:
-                rows.append({**base, 'ticker': '', 'theme': '',
-                             'article_type': 'price_only'})
-                continue
-            tickers = a.get('tickers') or ['']
-            for t in tickers:
-                for th in themes:
-                    rows.append({**base, 'ticker': str(t), 'theme': str(th),
-                                 'article_type': 'individual'})
+        tickers = list(dict.fromkeys(str(t) for t in (a.get('tickers') or []) if t))
+        subjects = material_event_subjects(a)
+        targets = a.get('target_prices') or []
+        for ticker in tickers or ['']:
+            assigned = [p for p in targets if isinstance(p, dict) and ticker and
+                        (str(p.get('ticker') or '') == ticker or (len(tickers) == 1 and not p.get('ticker')))]
+            stock_row = {**base, 'ticker': ticker, 'target_prices_json': json.dumps(assigned, ensure_ascii=False)}
+            if ticker in subjects:
+                stock_row['material_event_type'] = str(a.get('material_event_type') or '')
+            rows.extend({**stock_row, 'theme': str(theme)} for theme in themes)
 
     return rows
 
@@ -850,6 +879,37 @@ def _atomic_write_parquet(df, path: Path) -> None:
             last_err = e
             time.sleep(0.2 * (attempt + 1))
     raise IOError(f"atomic swap failed after 3 retries: {path}: {last_err}")
+
+
+def news_detection_dates(end_date=None, start_date=None):
+    """The midnight run summarizes the last completed Taiwan calendar day."""
+    import pandas as pd
+    end = (pd.Timestamp(end_date).normalize() if end_date else
+           pd.Timestamp.now(tz='Asia/Taipei').tz_localize(None).normalize() - pd.Timedelta(days=1))
+    start = pd.Timestamp(start_date).normalize() if start_date else end
+    if start > end:
+        raise ValueError('--since 必須早於或等於 --date')
+    return pd.date_range(start, end, freq='D')
+
+
+def write_news_detections(path, day, signals):
+    """Replace one observed date's signals. Keep other dates when replaying an archive."""
+    import pandas as pd
+    from filelock import FileLock
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(path) + '.lock'):
+        old = pd.read_parquet(path) if path.exists() else pd.DataFrame()
+        if old.empty and signals.empty and path.exists():
+            return
+        if not old.empty:
+            keep = pd.to_datetime(old['detection_date']).dt.normalize().ne(day)
+            if signals.empty and keep.all():
+                return
+            old = old[keep]
+        combined = pd.concat([old, signals], ignore_index=True)
+        if not combined.empty:
+            combined = combined.sort_values('detection_date', ascending=False, kind='stable')
+        _atomic_write_parquet(combined, path)
 
 
 def _partition_for_article(article_date: str) -> str:
@@ -1258,7 +1318,7 @@ def rebuild_analyst_targets() -> dict:
     1. Read archive last 1y (升降評稀疏不限 90d hot view)
     2. Filter article_type='individual' + 非空 ticker + target_prices_json != '[]'
     3. Explode target_prices JSON → 1 row per (event, ticker, broker)
-    4. Dedupe by (event_id, ticker, broker) keep first
+    4. Deduplicate the same quote across themes; retain distinct prices from unnamed sources.
     5. Output schema: ticker / date / source / event_id / broker / target_price /
        rating / sentiment / confidence / title
 
@@ -1267,7 +1327,7 @@ def rebuild_analyst_targets() -> dict:
     import pandas as pd
     cutoff_dt = datetime.now() - timedelta(days=THEMES_CORE_LOOKBACK_DAYS)
     cutoff_partition = cutoff_dt.strftime('%Y-%m')
-    out_cols = ['ticker', 'date', 'source', 'event_id', 'broker', 'target_price',
+    out_cols = ['ticker', 'date', 'source', 'event_id', 'broker', 'target_price', 'currency',
                 'rating', 'sentiment', 'confidence', 'title']
     empty_schema = pd.DataFrame(columns=out_cols)
 
@@ -1302,7 +1362,7 @@ def rebuild_analyst_targets() -> dict:
                 price = float(t.get('price', 0) or 0)
             except (TypeError, ValueError):
                 continue
-            if not broker or price <= 0:
+            if not 0 < price < float('inf'):
                 continue
             rating = str(t.get('rating', '') or '').strip()[:20]
             rows.append({
@@ -1312,6 +1372,7 @@ def rebuild_analyst_targets() -> dict:
                 'event_id': str(r.get('event_id', '')),
                 'broker': broker[:30],
                 'target_price': price,
+                'currency': str(t.get('currency') or '').strip().upper(),
                 'rating': rating,
                 'sentiment': float(r.get('sentiment', 0.0) or 0.0),
                 'confidence': int(r.get('confidence', 0) or 0),
@@ -1322,17 +1383,17 @@ def rebuild_analyst_targets() -> dict:
         return {'rows': 0, 'tickers': 0, 'brokers': 0}
 
     out_df = pd.DataFrame(rows)
-    # Dedupe by (event_id, ticker, broker) keep first (highest confidence at top)
+    # Multiple quotes, including unnamed sources, can occur in the same article.
     out_df = out_df.sort_values('confidence', ascending=False)
     out_df = out_df.drop_duplicates(
-        subset=['event_id', 'ticker', 'broker'], keep='first')
+        subset=['event_id', 'ticker', 'broker', 'target_price', 'currency'], keep='first')
     out_df = out_df.sort_values('date', ascending=False).reset_index(drop=True)
 
     _atomic_write_parquet(out_df, ANALYST_TARGETS_PATH)
     return {
         'rows': len(out_df),
         'tickers': int(out_df['ticker'].nunique()),
-        'brokers': int(out_df['broker'].nunique()),
+        'brokers': int(out_df.loc[out_df['broker'].ne(''), 'broker'].nunique()),
     }
 
 
@@ -1553,30 +1614,7 @@ def main():
             raw_outputs.append({'batch': batch_idx, 'output': output, 'err': 'parse_failed'})
             continue
 
-        # Map batch local id (1..20) back to global article (start..start+20)
-        for local_i, a in enumerate(batch, 1):
-            match = next((e for e in extracted
-                          if e.get('id') in (local_i, str(local_i),
-                                             f'Article {local_i}')), None)
-            if not match:
-                continue
-            merged.append({
-                **a,
-                'article_type': match.get('article_type', 'individual'),
-                'themes': match.get('themes', []),
-                'tickers': match.get('tickers', []),
-                'sector_tag': match.get('sector_tag', ''),
-                'macro_topic': match.get('macro_topic', ''),
-                'sentiment': match.get('sentiment', 0.0),
-                'tone': match.get('tone', 'neutral'),
-                'confidence': match.get('confidence', 0),
-                # Phase 1 #1: earnings 5 欄, 非法說會文章為 null
-                'forward_eps_change': match.get('forward_eps_change') or '',
-                'forward_revenue_guidance': match.get('forward_revenue_guidance') or '',
-                'forward_gross_margin': match.get('forward_gross_margin') or '',
-                'key_capacity_event': match.get('key_capacity_event') or '',
-                'q_period': match.get('q_period') or '',
-            })
+        merged.extend(merge_extracted_batch(batch, extracted))
         logger.info("  Batch %d done (%.1fs, %d chars output, +%d merged)",
                     batch_idx + 1, elapsed, len(output),
                     sum(1 for e in extracted if e.get('id')))

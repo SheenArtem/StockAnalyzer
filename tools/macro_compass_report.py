@@ -283,7 +283,10 @@ def collect_context() -> str:
 
     # Sentiment 既有
     pcr = _safe_read_parquet(DATA / "sentiment" / "pcr_history.parquet")
-    if pcr is not None and not pcr.empty and 'pcr_oi' in pcr.columns:
+    if pcr is not None and not pcr.empty:
+        pcr = pcr.rename(columns={raw: label for raw, label in
+                                  [('pc_ratio_oi', 'pcr_oi'), ('pc_ratio_volume', 'pcr_volume')]
+                                  if label not in pcr.columns}).sort_index()
         lines.append("### H. 情緒/期權 (pcr_history)")
         for col in ['pcr_oi', 'pcr_volume']:
             if col in pcr.columns:

@@ -24,6 +24,11 @@ from datetime import datetime
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from report_library import load_report_index, present_report
+
 DATA = REPO / "data"
 CTA_DIR = REPO / "reports"
 
@@ -70,7 +75,7 @@ def sync_cta_reports(publish_repo: Path) -> int:
 # ---------------------------------------------------------------------------
 def _parse_ai(fn: str) -> tuple[str, str, str]:
     """TICKER_YYYYMMDD_HHMMSS.html -> (title, date, time)。"""
-    m = re.match(r"(.+?)_(\d{8})_(\d{6})\.html$", fn)
+    m = re.match(r"(.+?)_(\d{8})_(\d{6})(?:_\d+)?\.html$", fn)
     if not m:
         return fn[:-5], "", ""
     tk, d, t = m.groups()
@@ -97,6 +102,13 @@ def _card(href: str, title: str, sub: str) -> str:
             f'<div class="s">{html.escape(sub)}</div></a>')
 
 
+def _source_pages(category, directory):
+    if category == 'ai':
+        return [(directory / r['filename'], r) for r in load_report_index(directory, strict=True)
+                if r['format'] == 'html']
+    return [(path, None) for path in directory.glob('*.html')]
+
+
 def build_index(publish_repo: Path) -> str:
     """掃 publish_repo 下各子資料夾的 *.html，產生深色封面頁。
 
@@ -113,8 +125,9 @@ def build_index(publish_repo: Path) -> str:
             cols.append((cat, f'<h2>{html.escape(CATEGORY_TITLES[cat])}</h2>', ""))
             continue
         parser = _PARSERS[cat]
-        files = list(sub.glob("*.html"))
-        has_latest = (sub / "latest.html").exists()
+        files = [sub / path.name for path, _ in _source_pages(cat, SOURCES[cat])
+                 if (sub / path.name).is_file()]
+        has_latest = any(f.name == 'latest.html' for f in files)
         if cat == "macro":
             # latest.html 改放標題旁連結按鈕，不再單獨列卡片（避免與最新日期卡重複）
             files = [f for f in files if f.name != "latest.html"]
@@ -210,7 +223,15 @@ def sync_files(publish_repo: Path) -> int:
             continue
         dst = publish_repo / cat
         dst.mkdir(parents=True, exist_ok=True)
-        for f in src.glob("*.html"):
+        for f, record in _source_pages(cat, src):
+            if record is not None:
+                raw = f.read_bytes()
+                source_text = raw.decode('utf-8')
+                shown = present_report(record, source_text)
+                if shown != source_text:
+                    (dst / f.name).write_bytes(shown.encode('utf-8'))
+                    n += 1
+                    continue
             shutil.copy2(f, dst / f.name)
             n += 1
     return n
@@ -236,26 +257,34 @@ def publish(repo: Path = DEFAULT_PUBLISH_REPO, dry_run: bool = False) -> dict:
             return {"ok": True, "message": f"[dry-run] 複製 {copied} 個報告檔 + 重生 index，未 push。",
                     "url": PAGES_URL, "copied": copied, "pushed": False}
 
-        status = _run_git(["status", "--porcelain"], publish_repo)
-        if not status.stdout.strip():
-            return {"ok": True, "message": f"{copied} 個報告檔皆已是最新版本。",
-                    "url": PAGES_URL, "copied": copied, "pushed": False}
+        paths = ['index.html']
+        paths.extend(f'{cat}/{f.name}' for cat, src in SOURCES.items() for f, _ in _source_pages(cat, src))
+        paths.extend(f"cta/{r['report_id']}.{ext}" for r in load_cta_index() for ext in ('html', 'pdf'))
+        # Include only files synchronized by this action; preserve other edits and staged files.
+        add = _run_git(['add', '--', *paths], publish_repo)
+        if add.returncode:
+            raise RuntimeError(add.stderr.strip() or 'git add 失敗')
+        diff = _run_git(['diff', '--cached', '--quiet', '--', *paths], publish_repo)
+        if diff.returncode not in (0, 1):
+            raise RuntimeError(diff.stderr.strip() or 'git diff 失敗')
+        if diff.returncode == 1:
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M")
+            commit = _run_git(["-c", "commit.gpgsign=false", "commit", "--only",
+                               "-m", f"Publish reports {ts}", "--", *paths], publish_repo)
+            if commit.returncode:
+                raise RuntimeError(f"commit 失敗: {commit.stdout.strip()} {commit.stderr.strip()}")
 
-        _run_git(["add", "-A"], publish_repo)
-        ts = datetime.now().strftime("%Y-%m-%d %H:%M")
-        commit = _run_git(["-c", "commit.gpgsign=false", "commit",
-                           "-m", f"Publish reports {ts}"], publish_repo)
-        if commit.returncode != 0:
-            return {"ok": False, "message": f"commit 失敗: {commit.stdout.strip()} {commit.stderr.strip()}",
+        # A failed earlier push leaves a clean worktree and a pending commit.
+        push = _run_git(["push", "--porcelain"], publish_repo)
+        if push.returncode:
+            return {"ok": False, "message": f"push 失敗: {push.stderr.strip()}",
                     "url": PAGES_URL, "copied": copied, "pushed": False}
-
-        push = _run_git(["push"], publish_repo)
-        if push.returncode != 0:
-            return {"ok": False, "message": f"push 失敗 (檢查 git 認證): {push.stderr.strip()}",
-                    "url": PAGES_URL, "copied": copied, "pushed": False}
-
-        return {"ok": True, "message": f"已同步 {copied} 個報告檔，Pages 約 30-60 秒後更新。",
-                "url": PAGES_URL, "copied": copied, "pushed": True}
+        updated = any(line.startswith((' ', '*', '+')) and '\t' in line
+                      for line in push.stdout.splitlines())
+        message = (f"已同步 {copied} 個報告檔，Pages 約 30-60 秒後更新。" if updated
+                   else f"{copied} 個報告檔皆已是最新版本。")
+        return {"ok": True, "message": message, "url": PAGES_URL,
+                "copied": copied, "pushed": updated}
     except Exception as e:  # clone 失敗等
         return {"ok": False, "message": f"發佈失敗: {e}",
                 "url": PAGES_URL, "copied": 0, "pushed": False}

@@ -64,8 +64,6 @@ def render_ai_reports():
     #  AI 研究報告庫
     # ====================================================================
     from ai_report import (
-        generate_report as _gen_report,
-        save_report as _save_report,
         load_report_index as _load_index,
         load_report_content as _load_content,
         delete_report as _delete_report,
@@ -249,101 +247,17 @@ def render_ai_reports():
                 st.code(_pr['prompt'], language=None)
 
         st.markdown("#### 📥 貼回 claude.ai 輸出")
-        # 「貼回類型」radio 隱藏 (2026-06-04)：一律「整頁 HTML 直存」（JSON 灌模板/MD 路徑邏輯保留待用，還原 radio 即可切回）
-        _paste_html_mode = 'fullhtml'
-        if _ai_format == 'html' and _paste_html_mode == 'json':
-            st.caption(
-                "把 claude.ai 的 JSON 回傳貼到下方 → 點「處理並儲存」會自動解析 + 灌模板 + 存到報告庫。"
-                "**股票代號直接從 JSON `meta.ticker` 抓**（不靠上方表單）。"
-            )
-            _paste_placeholder = '{"meta": {"ticker": "CRCL", ...}, ...}'
-        elif _ai_format == 'html' and _paste_html_mode == 'fullhtml':
-            _paste_ticker_show = _ai_ticker.strip().upper() if _ai_ticker and _ai_ticker.strip() else "(未填)"
-            st.caption(
-                f"把 claude.ai 直接生好的完整 HTML 頁面貼到下方 → 直接存檔，不再灌本地模板。"
-                f"**整頁 HTML 模式必須先在上方輸入股票代號**（=`{_paste_ticker_show}`），用作存檔代號。"
-            )
-            _paste_placeholder = '<!DOCTYPE html><html>...</html>'
-        else:
-            _paste_ticker_show = _ai_ticker.strip().upper() if _ai_ticker and _ai_ticker.strip() else "(未填)"
-            st.caption(
-                f"把 claude.ai 的 markdown 報告貼到下方 → 點「處理並儲存」存到報告庫。"
-                f"**Markdown 模式必須先在上方輸入股票代號**（=`{_paste_ticker_show}`），無法從純文字自動抓。"
-            )
-            _paste_placeholder = 'markdown 報告全文'
-        _paste = st.text_area(
-            "貼上 claude.ai 輸出",
-            value="",
-            height=200,
-            placeholder=_paste_placeholder,
-            key='ai_paste_textarea',
-        )
-        if st.button("📥 處理並儲存到報告庫", type='primary', key='ai_paste_save_btn',
-                     disabled=_is_running):
-            if not _paste or not _paste.strip():
-                st.error("請先貼上 claude.ai 輸出")
+        st.caption("可貼上提示詞產出的 JSON，系統會套用報告模板。若貼上完整 HTML，請在上方填寫股票代號。")
+        pasted = st.text_area("貼上 claude.ai 輸出", height=200, key='ai_paste_textarea')
+        if st.button("📥 處理並儲存到報告庫", type='primary', key='ai_paste_save_btn', disabled=_is_running):
+            from ai_report import import_dashboard_report
+            try:
+                rid = import_dashboard_report(_ai_ticker, pasted)
+            except (ValueError, OSError) as exc:
+                st.error(f"儲存失敗：{exc}")
             else:
-                try:
-                    if _ai_format == 'html' and _paste_html_mode == 'json':
-                        from ai_report import render_html_from_claude_output, save_report_html
-                        # HTML 路徑：先 ticker fallback 給 render 用做 title 預設，實際存檔用 JSON meta.ticker
-                        _fallback_ticker = (_ai_ticker.strip().upper() if _ai_ticker and _ai_ticker.strip() else 'UNKNOWN')
-                        with st.spinner("解析 JSON + 灌模板..."):
-                            _ok, _html_or_err, _json_data = render_html_from_claude_output(
-                                _fallback_ticker, _paste
-                            )
-                        if not _ok:
-                            st.error(f"處理失敗: {_html_or_err}")
-                        else:
-                            _meta_ticker = str((_json_data.get('meta') or {}).get('ticker', '')).strip().upper()
-                            if not _meta_ticker:
-                                st.error("JSON `meta.ticker` 為空，請確認 claude.ai 回傳完整")
-                            else:
-                                # 提示跨代號不一致 (form 填 X 但 claude 回 Y)
-                                if _ai_ticker and _ai_ticker.strip() and _ai_ticker.strip().upper() != _meta_ticker:
-                                    st.info(
-                                        f"ℹ️ 上方表單填的是 `{_ai_ticker.strip().upper()}`，但 JSON `meta.ticker`=`{_meta_ticker}`；"
-                                        f"以 JSON 為準存成 **{_meta_ticker}** 報告。"
-                                    )
-                                _rid = save_report_html(
-                                    _meta_ticker, _html_or_err,
-                                    json_data=_json_data,
-                                )
-                                st.success(f"✅ 已存到報告庫 (ID: `{_rid}`)，可到「報告庫」查看")
-                                st.session_state.pop('ai_paste_textarea', None)
-                    elif _ai_format == 'html' and _paste_html_mode == 'fullhtml':
-                        # 整頁 HTML 直存：不解析 JSON、不灌模板、不寫 sidecar；ticker 只能靠上方表單
-                        _save_ticker = _ai_ticker.strip().upper() if _ai_ticker else ""
-                        if not _save_ticker:
-                            st.error("整頁 HTML 模式請在上方「股票代號」欄輸入代號")
-                        else:
-                            is_valid, err_msg = validate_ticker(_save_ticker)
-                            if not is_valid:
-                                st.error(f"代號格式不正確: {err_msg}")
-                            else:
-                                _paste_head = _paste.strip()[:200].lower()
-                                if not (_paste_head.startswith('<!doctype') or _paste_head.startswith('<html')):
-                                    st.warning("⚠️ 內容不像完整 HTML（沒 `<!DOCTYPE` 或 `<html` 開頭），仍會存檔但可能無法正常顯示。")
-                                from ai_report import save_report_html
-                                _rid = save_report_html(_save_ticker, _paste, json_data=None)
-                                st.success(f"✅ 已存到報告庫 (ID: `{_rid}`)，可到「報告庫」查看")
-                                st.session_state.pop('ai_paste_textarea', None)
-                    else:
-                        # MD 路徑：無法自動抓 ticker，必須靠 form
-                        _save_ticker = _ai_ticker.strip().upper() if _ai_ticker else ""
-                        if not _save_ticker:
-                            st.error("Markdown 模式請在上方「股票代號」欄輸入代號")
-                        else:
-                            is_valid, err_msg = validate_ticker(_save_ticker)
-                            if not is_valid:
-                                st.error(f"代號格式不正確: {err_msg}")
-                            else:
-                                from ai_report import save_report
-                                _rid = save_report(_save_ticker, _paste)
-                                st.success(f"✅ 已存到報告庫 (ID: `{_rid}`)，可到「報告庫」查看")
-                                st.session_state.pop('ai_paste_textarea', None)
-                except Exception as _save_err:
-                    st.error(f"儲存失敗: {type(_save_err).__name__}: {_save_err}")
+                st.success(f"已存到報告庫（ID：{rid}）。")
+                st.session_state.pop('ai_paste_textarea', None)
 
     else:
         # 隱藏表單時保留選填問題與還未儲存的報告草稿。

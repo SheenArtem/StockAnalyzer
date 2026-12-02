@@ -17,11 +17,20 @@
   - 交易依 (date, created_at, id) 時序處理，輸入順序不限
 """
 import json
-from datetime import date, datetime
+import math
+import os
+import re
+from contextlib import contextmanager
+from copy import deepcopy
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from zoneinfo import ZoneInfo
 
 import pandas as pd
+from filelock import FileLock
 
+from portfolio_actions import ledger_events, transaction_changes, split_ratio
 from ticker_market import market_of, tw_core
 
 # 儲存位置（測試用 monkeypatch 覆寫 MANUAL_TRADES_DIR 即可，_store_file 動態組路徑）
@@ -29,7 +38,7 @@ MANUAL_TRADES_DIR = Path(__file__).resolve().parent / 'data' / 'manual_trades'
 STORE_FILENAME = 'transactions.json'
 SCHEMA_VERSION = 1
 
-_VALID_ACTIONS = ('buy', 'sell')
+_VALID_ACTIONS = ('buy', 'sell', 'split')
 _EPS = 1e-6  # 股數浮點容差（判斷平倉/賣超）
 
 # 台股費用估算率（券商手續費未計低消 20 元 / 折讓；使用者可自行覆寫）
@@ -103,17 +112,56 @@ def load_transactions() -> list:
     except Exception as e:
         raise ValueError(f"交易紀錄檔毀損無法解析：{path}（{e}）") from e
     if isinstance(data, dict):
-        return list(data.get('transactions', []))
-    if isinstance(data, list):  # 容忍舊格式（純 list）
-        return data
-    raise ValueError(f"交易紀錄檔格式非預期：{path}")
+        if data.get('schema_version', SCHEMA_VERSION) != SCHEMA_VERSION:
+            raise ValueError(f"不支援的交易紀錄檔版本：{path}")
+        data = data.get('transactions')
+    if not isinstance(data, list) or not all(isinstance(t, dict) for t in data):
+        raise ValueError(f"交易紀錄檔格式非預期：{path}")
+    return data
+
+
+def _write_transactions(transactions):
+    payload = {'schema_version': SCHEMA_VERSION, 'transactions': list(transactions)}
+    tmp_name = None
+    try:
+        with NamedTemporaryFile(mode='w', encoding='utf-8', dir=MANUAL_TRADES_DIR,
+                                prefix='transactions-', suffix='.tmp', delete=False) as tmp:
+            tmp_name = tmp.name
+            json.dump(payload, tmp, ensure_ascii=False, indent=2, allow_nan=False)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_name, _store_file())
+    finally:
+        if tmp_name is not None:
+            Path(tmp_name).unlink(missing_ok=True)
+
+
+@contextmanager
+def _edit_ledger():
+    MANUAL_TRADES_DIR.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(_store_file()) + '.lock', timeout=10):
+        before = load_transactions()
+        txns = deepcopy(before)
+        yield txns
+        if before != txns:
+            old = {t['id']: t for t in before}
+            new = {t['id']: t for t in txns}
+            if len(new) != len(txns):
+                raise ValueError('交易識別碼重複')
+            changed = {i for i in old.keys() | new.keys() if old.get(i) != new.get(i)}
+            affected = {t['ticker'] for ledger in (old, new) for i, t in ledger.items() if i in changed}
+            derive_holdings([t for t in txns if t['ticker'] in affected])
+            _write_transactions(txns)
 
 
 def save_transactions(transactions: list) -> None:
-    MANUAL_TRADES_DIR.mkdir(parents=True, exist_ok=True)
-    payload = {'schema_version': SCHEMA_VERSION, 'transactions': list(transactions)}
-    _store_file().write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+    with _edit_ledger() as txns:
+        txns[:] = transactions
+
+
+def market_today(market):
+    zone = 'Asia/Taipei' if market == 'tw' else 'America/New_York'
+    return datetime.now(ZoneInfo(zone)).date()
 
 
 # ====================================================================
@@ -125,19 +173,26 @@ def validate_transaction(ticker, action, txn_date, shares, price,
     """回傳 (ok: bool, err_msg: str)。UI 先呼叫顯示錯誤；add/update 內也會擋。"""
     if not str(ticker or '').strip():
         return False, "代號不可空白"
+    if not re.fullmatch(r'[A-Z0-9][A-Z0-9.\-]{0,19}', str(ticker).strip().upper()):
+        return False, '股票代號只接受英數字、點與連字號'
     if action not in _VALID_ACTIONS:
-        return False, f"action 必須是 buy/sell，收到 {action!r}"
+        return False, f"action 必須是 buy/sell/split，收到 {action!r}"
     try:
+        if not all(math.isfinite(float(v)) for v in (shares, price, fee, tax)):
+            return False, "股數 / 價格 / 費用必須是有限數值"
         if float(shares) <= 0:
             return False, "股數必須 > 0"
-        if float(price) <= 0:
+        if action == 'split' and (float(shares) == 1 or any(float(v) != 0 for v in (price, fee, tax))):
+            return False, "分割僅填換股比例，不填成交價及費稅"
+        if action != 'split' and float(price) <= 0:
             return False, "價格必須 > 0"
         if float(fee) < 0 or float(tax) < 0:
             return False, "手續費 / 稅不可為負"
     except (TypeError, ValueError):
         return False, "股數 / 價格 / 費用必須是數字"
     try:
-        _parse_date(txn_date)
+        if _parse_date(txn_date) > market_today(detect_market(ticker)):
+            return False, '交易日期不可晚於該市場今天'
     except Exception:
         return False, f"日期格式錯誤（需 YYYY-MM-DD）：{txn_date!r}"
     return True, ""
@@ -171,7 +226,7 @@ def _build_record(txns, ticker, action, txn_date, shares, price,
         'fee': float(fee or 0),
         'tax': float(tax or 0),
         'note': str(note or ''),
-        'created_at': datetime.now().isoformat(timespec='seconds'),
+        'created_at': datetime.now().isoformat(timespec='microseconds'),
     }
 
 
@@ -180,21 +235,22 @@ def add_transaction(ticker, action, txn_date, shares, price,
     ok, err = validate_transaction(ticker, action, txn_date, shares, price, fee, tax)
     if not ok:
         raise ValueError(err)
-    txns = load_transactions()
-    rec = _build_record(txns, ticker, action, txn_date, shares, price, fee, tax, note)
-    txns.append(rec)
-    save_transactions(txns)
+    with _edit_ledger() as txns:
+        rec = _build_record(txns, ticker, action, txn_date, shares, price, fee, tax, note)
+        txns.append(rec)
     return rec
 
 
-def update_transaction(txn_id: str, **fields) -> dict:
+def update_transaction(txn_id: str, *, expected=None, **fields) -> dict:
     """更新既有交易的可編輯欄位（ticker/action/date/shares/price/fee/tax/note）。
     重新驗證 + 重新正規化 ticker/market/date。找不到 id -> KeyError。
     """
-    txns = load_transactions()
-    for t in txns:
-        if t.get('id') != txn_id:
-            continue
+    with _edit_ledger() as txns:
+        t = next((t for t in txns if t.get('id') == txn_id), None)
+        if t is None:
+            raise KeyError(txn_id)
+        if expected is not None and t != expected:
+            raise ValueError('這筆交易已被更動，請重新選取')
         merged = {
             'ticker': fields.get('ticker', t.get('ticker')),
             'action': fields.get('action', t.get('action')),
@@ -218,19 +274,19 @@ def update_transaction(txn_id: str, **fields) -> dict:
         t['tax'] = float(merged['tax'] or 0)
         if 'note' in fields:
             t['note'] = str(fields['note'] or '')
-        save_transactions(txns)
         return t
-    raise KeyError(txn_id)
 
 
-def delete_transaction(txn_id: str) -> bool:
+def delete_transaction(txn_id: str, *, expected=None) -> bool:
     """刪除指定 id。有刪到回 True，找不到回 False。"""
-    txns = load_transactions()
-    kept = [t for t in txns if t.get('id') != txn_id]
-    if len(kept) == len(txns):
-        return False
-    save_transactions(kept)
-    return True
+    with _edit_ledger() as txns:
+        match = next((t for t in txns if t.get('id') == txn_id), None)
+        if match is None:
+            return False
+        if expected is not None and expected != match:
+            raise ValueError('這筆交易已被更動，請重新選取')
+        txns.remove(match)
+        return True
 
 
 # ====================================================================
@@ -243,7 +299,7 @@ def _sorted_txns(transactions: list) -> list:
                                  t.get('id', '')))
 
 
-def derive_holdings(transactions: list) -> dict:
+def derive_holdings(transactions: list, *, as_of=None, changes=None) -> dict:
     """折疊交易 -> 每檔持倉狀態（移動平均成本法）。
 
     回傳 dict：ticker -> {
@@ -253,9 +309,18 @@ def derive_holdings(transactions: list) -> dict:
     已平倉（shares≈0）者仍保留於結果（realized_pnl 供顯示已實現），shares=0。
     賣超 -> raise ValueError。
     """
+    if changes is None:
+        changes = transaction_changes(transactions)
     state = {}
-    for t in _sorted_txns(transactions):
+    for t in ledger_events(transactions, changes, as_of or date.today()):
         tk = t['ticker']
+        if t['action'] == 'split':
+            held = state.get(tk)
+            if held and held['shares'] > _EPS:
+                ratio = split_ratio(t)
+                held['shares'] *= ratio
+                held['avg_cost'] = held['cost_basis'] / held['shares']
+            continue
         rec = state.setdefault(tk, {
             'ticker': tk,
             'market': t.get('market') or detect_market(tk),
@@ -272,7 +337,7 @@ def derive_holdings(transactions: list) -> dict:
         if action == 'buy':
             if rec['shares'] <= _EPS:          # 開新一輪持倉：記錄這輪建倉日
                 rec['entry_date'] = t['date']
-            rec['cost_basis'] += s * px + fee
+            rec['cost_basis'] += s * px + fee + tax
             rec['shares'] += s
             rec['buy_shares'] += s
             rec['avg_cost'] = rec['cost_basis'] / rec['shares'] if rec['shares'] > _EPS else 0.0
@@ -301,7 +366,7 @@ def open_positions(holdings: dict) -> list:
     return [rec for rec in holdings.values() if rec['shares'] > _EPS]
 
 
-def closed_positions(transactions: list) -> list:
+def closed_positions(transactions: list, *, changes=None, as_of=None) -> list:
     """所有『已完全平倉』的 round-trip（含後來又重新建倉的先前回合）。
 
     每筆 dict：ticker, market, entry_date, exit_date, holding_days,
@@ -312,8 +377,18 @@ def closed_positions(transactions: list) -> list:
     """
     result = []
     runs = {}  # ticker -> 當前回合狀態
-    for t in _sorted_txns(transactions):
+    if changes is None:
+        changes = transaction_changes(transactions)
+    for t in ledger_events(transactions, changes, as_of or date.today()):
         tk = t['ticker']
+        if t['action'] == 'split':
+            run = runs.get(tk)
+            if run:
+                ratio = split_ratio(t)
+                for field in ('shares', 'buy_shares', 'sell_shares'):
+                    run[field] *= ratio
+                run['avg_cost'] = run['cost_basis'] / run['shares']
+            continue
         s = float(t['shares'])
         px = float(t['price'])
         fee = float(t.get('fee', 0) or 0)
@@ -328,10 +403,10 @@ def closed_positions(transactions: list) -> list:
                     'avg_cost': 0.0, 'buy_shares': 0.0, 'buy_amount': 0.0,
                     'sell_shares': 0.0, 'proceeds': 0.0, 'realized': 0.0,
                 }
-            run['cost_basis'] += s * px + fee
+            run['cost_basis'] += s * px + fee + tax
             run['shares'] += s
             run['buy_shares'] += s
-            run['buy_amount'] += s * px + fee
+            run['buy_amount'] += s * px + fee + tax
             run['avg_cost'] = run['cost_basis'] / run['shares']
         elif t['action'] == 'sell':
             if run is None or s > run['shares'] + _EPS:
@@ -376,7 +451,7 @@ def value_positions(holdings: dict, prices: dict) -> list:
     for rec in open_positions(holdings):
         px = prices.get(rec['ticker']) if prices else None
         row = dict(rec)
-        if px is None:
+        if px is None or not math.isfinite(float(px)) or float(px) <= 0:
             row.update(current_price=None, market_value=None,
                        unrealized_pnl=None, return_pct=None)
         else:
@@ -426,6 +501,46 @@ def summarize(holdings: dict, prices: dict) -> tuple:
     return by_market, valued
 
 
+def daily_profit(transactions, quotes, market, quote_days, changes):
+    """同一場次的期末市值－前一場次市值－買入淨額＋賣出淨額（同幣別）。"""
+    trades = [t for t in transactions if (t.get('market') or detect_market(t['ticker'])) == market]
+    days = [quote_days[t['ticker']] for t in trades if quote_days.get(t['ticker'])]
+    if not days:
+        return None
+    day = max(days)
+    if any(day < _parse_date(t['date']) <= market_today(market) for t in trades):
+        return None
+    start = derive_holdings(trades, as_of=day - timedelta(days=1), changes=changes)
+    end = derive_holdings(trades, as_of=day, changes=changes)
+    profit = 0.
+    for tk in end:
+        before = start.get(tk, {}).get('shares', 0.)
+        after = end[tk]['shares']
+        if before <= _EPS and after <= _EPS:
+            continue
+        quote = quotes.get(tk, {})
+        if quote_days.get(tk) != day:
+            return None
+        if before > _EPS:
+            # 供應商的前收在拆股日可能是原股或新股單位，不能混算。
+            prev = quote.get('prev_close')
+            if day in changes.get(tk, {}) or prev is None or not math.isfinite(prev) or prev <= 0:
+                return None
+            profit -= before * prev
+        if after > _EPS:
+            price = quote.get('price')
+            if price is None or not math.isfinite(price) or price <= 0:
+                return None
+            profit += after * price
+    for t in trades:
+        if t['date'] != day.isoformat() or t['action'] == 'split':
+            continue
+        amount = t['shares'] * t['price']
+        profit += amount if t['action'] == 'sell' else -amount
+        profit -= float(t.get('fee', 0) or 0) + float(t.get('tax', 0) or 0)
+    return profit
+
+
 # ====================================================================
 #  淨值曲線（時間加權報酬 TWR，中和買賣現金流）
 # ====================================================================
@@ -443,7 +558,8 @@ def nav_close_prices(series):
     return close.where((close > 0) & (close < float('inf'))).sort_index()
 
 
-def build_nav_series(transactions: list, price_history: dict, market: str, *, market_dates=None):
+def build_nav_series(transactions: list, price_history: dict, market: str, *, market_dates=None,
+                     changes=None):
     """逐日 TWR 淨值曲線（單一市場；不同幣別不混算）。
 
     transactions: 全部交易；price_history: {ticker: pandas.Series(Close, DatetimeIndex)}；
@@ -463,8 +579,10 @@ def build_nav_series(transactions: list, price_history: dict, market: str, *, ma
     以 TWR 中和加減碼時點，讓 nav / Sharpe 反映「策略」表現而非資金進出時機。
     """
     empty = pd.DataFrame(columns=['mv', 'flow', 'ret', 'nav'])
-    txns = [t for t in _sorted_txns(transactions)
-            if (t.get('market') or detect_market(t['ticker'])) == market]
+    if changes is None:
+        changes = transaction_changes(transactions)
+    txns = [t for t in _sorted_txns(transactions) if t['action'] != 'split'
+            and (t.get('market') or detect_market(t['ticker'])) == market]
     if not txns:
         return empty
 
@@ -472,6 +590,12 @@ def build_nav_series(transactions: list, price_history: dict, market: str, *, ma
     for t in txns:
         first_trade.setdefault(t['ticker'], pd.Timestamp(t['date']))
     tickers = sorted(first_trade)
+    for tk in tickers:
+        relevant = [d for d in changes.get(tk, {}) if first_trade[tk].date() < d <= market_today(market)]
+        close = price_history.get(tk)
+        if relevant and close is not None and not close.attrs.get('portfolio_as_traded'):
+            empty.attrs['share_issue'] = f"{tk} {min(relevant)} 缺少已核實的換股比例或分割前後原始收盤價"
+            return empty
     # 保留所有交易代號的欄位，抓不到行情的股票也參與完整性檢查。
     closes = pd.DataFrame({tk: nav_close_prices(price_history.get(tk)) for tk in tickers})
     dates = closes.index
@@ -507,10 +631,21 @@ def build_nav_series(transactions: list, price_history: dict, market: str, *, ma
     # 當日買進的股數與現金成本（含手續費），用來把新部位以成交成本入帳，見下方說明
     buy_qty = pd.DataFrame(0.0, index=idx, columns=tickers)
     buy_cost = pd.DataFrame(0.0, index=idx, columns=tickers)
-    for t in txns:
+    opening_factor = pd.DataFrame(1.0, index=idx, columns=tickers)
+    market_changes = {tk: changes.get(tk, {}) for tk in tickers}
+    for t in ledger_events(txns, market_changes, idx[-1].date()):
         tk = t['ticker']
         ed = _eff(t['date'])
         if ed is None:
+            continue
+        if t['action'] == 'split':
+            if shares.at[ed, tk] > _EPS:
+                if not isinstance(t['ratio'], (float, int)) or not price_history[tk].attrs.get('portfolio_as_traded'):
+                    empty.attrs['share_issue'] = f"{tk} {t['date']} 缺少已核實的換股比例或分割前後原始收盤價"
+                    return empty
+                shares.loc[shares.index >= ed, tk] *= t['ratio']
+                opening_factor.at[ed, tk] *= t['ratio']
+                trade_days.add(ed)
             continue
         trade_days.add(ed)
         s_qty = float(t['shares'])
@@ -519,9 +654,9 @@ def build_nav_series(transactions: list, price_history: dict, market: str, *, ma
         tax = float(t.get('tax', 0) or 0)
         if t['action'] == 'buy':
             shares.loc[shares.index >= ed, tk] += s_qty
-            flow.loc[ed] += s_qty * px + fee
+            flow.loc[ed] += s_qty * px + fee + tax
             buy_qty.loc[ed, tk] += s_qty
-            buy_cost.loc[ed, tk] += s_qty * px + fee
+            buy_cost.loc[ed, tk] += s_qty * px + fee + tax
         else:
             shares.loc[shares.index >= ed, tk] -= s_qty
             flow.loc[ed] -= (s_qty * px - fee - tax)
@@ -544,7 +679,7 @@ def build_nav_series(transactions: list, price_history: dict, market: str, *, ma
     # code review P0-2：加碼 100 萬、當日收漲 1%，舊部位僅 2 萬時算出單日 +50%）。
     # 因此分子改用：當日淨增股數以成交均價入帳，其餘（含淨減倉）維持收盤計價。
     # 分母 prev_mv 仍用未調整的真實收盤市值。
-    prev_shares = shares.shift(1).fillna(0.0)
+    prev_shares = shares.shift(1).fillna(0.0) * opening_factor
     delta = shares - prev_shares
     added = delta.clip(lower=0.0)
     avg_buy_px = (buy_cost / buy_qty.where(buy_qty > 0)).fillna(0.0)
@@ -592,7 +727,7 @@ def ytd_return(series, current_value, year: int):
     return current_value / base - 1.0
 
 
-def position_ytd(entry_date, avg_cost, current_price, price_series, year: int):
+def position_ytd(entry_date, avg_cost, current_price, price_series, year: int, *, changes=None, as_of=None):
     """個人部位 YTD（「我的今年報酬」）：
       - 今年建倉（entry_date 落在 year）：以建倉均價為基準 -> current/avg_cost - 1
         （年初尚未持有，YTD 只能從建倉起算；此時等同該部位總報酬率）
@@ -611,4 +746,13 @@ def position_ytd(entry_date, avg_cost, current_price, price_series, year: int):
     if ed is not None and ed.year >= year:
         return (current_price / avg_cost - 1.0) if avg_cost else None
     base = ytd_baseline(price_series, year)
+    if base and changes:
+        cutoff = pd.Timestamp(year, 1, 1)
+        prior = price_series.index[price_series.index < cutoff]
+        base_day = prior[-1].date() if len(prior) else price_series.index[0].date()
+        for day, ratio in changes.items():
+            if base_day < day <= (as_of or date.today()):
+                if not isinstance(ratio, (int, float)) or not price_series.attrs.get('portfolio_as_traded'):
+                    return None
+                base /= ratio
     return (current_price / base - 1.0) if base else None

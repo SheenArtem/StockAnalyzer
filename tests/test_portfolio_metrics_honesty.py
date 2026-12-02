@@ -41,12 +41,12 @@ def test_eight_day_sample_is_not_annualised():
 
 
 def test_long_enough_sample_still_annualises():
-    m = pv._portfolio_metrics(_nav([0.0004] * pv._MIN_ANNUALIZE_DAYS))
+    m = pv._portfolio_metrics(_nav([0.0004] * (pv._MIN_ANNUALIZE_DAYS + 1)))
 
     assert m['can_annualize'] is True
     assert m['cagr'] is not None
     assert m['sharpe'] is not None
-    assert m['n_periods'] == pv._MIN_ANNUALIZE_DAYS
+    assert m['n_periods'] == pv._MIN_ANNUALIZE_DAYS + 1
 
 
 def test_threshold_is_inclusive_and_one_day_short_is_not():
@@ -119,5 +119,5 @@ def test_all_flat_series_does_not_divide_by_zero():
     m = pv._portfolio_metrics(_nav([0.0] * 60, [0.0] * 60))
 
     assert m['total_return'] == pytest.approx(0.0)
-    assert m['win_rate'] == pytest.approx(0.0)
+    assert m['win_rate'] is None
     assert not np.isinf(m['mdd'])

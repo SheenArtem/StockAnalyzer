@@ -33,7 +33,6 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
-from datetime import datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -42,7 +41,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / 'tools'))
 
-from news_theme_extract import dedupe_by_event_ticker  # noqa: E402
+from news_theme_extract import dedupe_by_event_ticker, news_detection_dates, write_news_detections  # noqa: E402
 
 ARCHIVE_DIR = REPO / 'data_cache' / 'news_archive'
 OUT_PATH = REPO / 'data' / 'news' / 'news_flow_anomaly.parquet'
@@ -56,28 +55,27 @@ logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s')
 
 
-def _load_archive_last_8d() -> pd.DataFrame:
-    """Read last 2 monthly partitions, filter individual + ticker non-empty."""
-    today = pd.Timestamp.now().normalize()
-    cutoff = today - pd.Timedelta(days=8)
+def _load_archive_last_8d(as_of: pd.Timestamp) -> pd.DataFrame:
+    """Read all monthly partitions in the requested window, filter individual + ticker non-empty."""
+    cutoff = as_of - pd.Timedelta(days=7)
     parts = []
-    for offset in range(2):  # this month + last month
-        target = today - pd.DateOffset(months=offset)
-        partition = target.strftime('%Y-%m')
-        path = ARCHIVE_DIR / partition / 'articles.parquet'
+    for month in pd.period_range(cutoff, as_of, freq='M'):
+        path = ARCHIVE_DIR / str(month) / 'articles.parquet'
         if path.exists():
             parts.append(pd.read_parquet(path))
     if not parts:
         return pd.DataFrame()
     df = pd.concat(parts, ignore_index=True)
     df['date'] = pd.to_datetime(df['date'], errors='coerce')
-    df = df[df['date'] >= cutoff].copy()
+    df = df[df['date'].between(cutoff, as_of)].copy()
+    day_observed = df['date'].eq(as_of).any()
 
     if 'article_type' in df.columns:
         df = df[df['article_type'] == 'individual']
     df = df[df['ticker'].astype(str).str.strip() != ''].copy()
 
     df = dedupe_by_event_ticker(df)
+    df.attrs['day_observed'] = bool(day_observed)
     return df
 
 
@@ -159,62 +157,44 @@ def detect_anomalies(df: pd.DataFrame, today: pd.Timestamp) -> pd.DataFrame:
     return pd.DataFrame(rows).sort_values('ratio', ascending=False).reset_index(drop=True)
 
 
-def append_to_parquet(new_df: pd.DataFrame) -> int:
-    """Append new anomaly rows to parquet, dedupe by (detection_date, ticker)."""
-    if new_df.empty:
-        # 仍寫一次空 parquet 確保 file 存在
-        if not OUT_PATH.exists():
-            OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-            new_df.to_parquet(OUT_PATH, index=False)
-        return 0
-    if OUT_PATH.exists():
-        old = pd.read_parquet(OUT_PATH)
-        merged = pd.concat([old, new_df], ignore_index=True)
-        merged = merged.sort_values('detected_at', ascending=False)
-        merged = merged.drop_duplicates(
-            subset=['detection_date', 'ticker'], keep='first')
-        merged = merged.sort_values('detection_date', ascending=False).reset_index(drop=True)
-        OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-        merged.to_parquet(OUT_PATH, index=False)
-        return len(new_df)
-    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    new_df.to_parquet(OUT_PATH, index=False)
-    return len(new_df)
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--dry-run', action='store_true', help='不寫 parquet')
     ap.add_argument('--date', type=str, default=None,
-                    help='Override today (YYYY-MM-DD), default = today')
+                    help='Override today (YYYY-MM-DD), default = last completed calendar day')
+    ap.add_argument("--since", help="First archive date to recalculate (inclusive, YYYY-MM-DD)")
     args = ap.parse_args()
 
-    today = pd.Timestamp(args.date).normalize() if args.date else pd.Timestamp.now().normalize()
-    logger.info("Detecting anomalies for date=%s", today.date())
+    try:
+        dates = news_detection_dates(args.date, args.since)
+    except ValueError as exc:
+        ap.error(str(exc))
+    for today in dates:
+        logger.info("Detecting anomalies for date=%s", today.date())
 
-    df = _load_archive_last_8d()
-    logger.info("Loaded %d archive rows last 8d (after dedupe)", len(df))
-    if df.empty:
-        logger.warning("No archive data; skip")
-        return 0
+        df = _load_archive_last_8d(today)
+        logger.info("Loaded %d archive rows last 8d (after dedupe)", len(df))
+        if not df.attrs.get('day_observed'):
+            logger.warning("No archive data; skip")
+            continue
 
-    anom = detect_anomalies(df, today)
-    logger.info("Detected %d anomaly tickers (today>=%d AND ratio>=%.1fx)",
-                len(anom), MIN_COUNT_TODAY, MIN_RATIO)
+        anom = detect_anomalies(df, today)
+        logger.info("Detected %d anomaly tickers (today>=%d AND ratio>=%.1fx)",
+                    len(anom), MIN_COUNT_TODAY, MIN_RATIO)
 
-    if not anom.empty:
-        for _, r in anom.head(10).iterrows():
-            logger.info("  %s %s: today=%d avg_7d=%.2f ratio=%.1fx themes=%s",
-                        r['ticker'], r['company_name'][:6],
-                        r['count_today'], r['count_7d_avg'], r['ratio'],
-                        r['top_themes'][:30])
+        if not anom.empty:
+            for _, r in anom.head(10).iterrows():
+                logger.info("  %s %s: today=%d avg_7d=%.2f ratio=%.1fx themes=%s",
+                            r['ticker'], r['company_name'][:6],
+                            r['count_today'], r['count_7d_avg'], r['ratio'],
+                            r['top_themes'][:30])
 
-    if args.dry_run:
-        logger.info("[dry-run] not writing parquet")
-        return 0
+        if args.dry_run:
+            logger.info("[dry-run] not writing parquet")
+            continue
 
-    n = append_to_parquet(anom)
-    logger.info("Appended %d new rows -> %s", n, OUT_PATH)
+        write_news_detections(OUT_PATH, today, anom)
+        logger.info("Saved %d rows for %s -> %s", len(anom), today.date(), OUT_PATH)
     return 0
 
 

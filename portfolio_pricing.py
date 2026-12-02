@@ -23,7 +23,7 @@ import requests
 
 import mis_twse_client
 from cache_manager import INTRADAY_CACHE_TTL
-from portfolio_store import detect_market, normalize_ticker
+from portfolio_store import detect_market, market_today, normalize_ticker
 from technical_analysis import is_bar_settled, load_and_resample
 
 logger = logging.getLogger(__name__)
@@ -226,7 +226,7 @@ def get_tw_quotes(tickers: list) -> dict:
             'source': 'mis.twse',
             'market_state': 'REGULAR',
             'name': q.get('name'),      # mis.twse payload 的 n（簡稱）
-            'asof': q.get('time'),
+            'asof': ' '.join(filter(None, (q.get('date'), q.get('time')))) or None,
         }
     return out
 
@@ -274,6 +274,17 @@ def can_reuse_eod_prices(prices, fetched_epoch):
 def _regular_us_symbol(ticker):
     # Yahoo 的特殊代號也含外國交易所、期貨與全天候資產，這些不共用紐約股票時段。
     return ticker.isascii() and ticker.isalpha()
+
+
+def quote_day(quote, market):
+    """由報價本身取得交易所日期。猜測讀取時間會將假日行情當成當日。"""
+    asof = quote.get('asof')
+    if isinstance(asof, (int, float)):
+        return datetime.fromtimestamp(asof, ZoneInfo(_MARKET_OPEN[market][0])).date()
+    try:
+        return datetime.fromisoformat(str(asof)).date()
+    except ValueError:
+        return None
 
 
 def _eod_quote(ticker: str, history_out=None) -> dict:
@@ -365,3 +376,34 @@ def get_price_history(tickers) -> dict:
             if len(s):
                 out[t] = s
     return out
+
+
+def split_history(ticker, start, changes):
+    """股數跨分割時要有同一次查得的價格與換股事件。最後回到各交易日的當時股數單位。"""
+    import pandas as pd
+    import yfinance as yf
+
+    symbols = [ticker] if detect_market(ticker) == 'us' else [f'{ticker}.TW', f'{ticker}.TWO']
+    for symbol in symbols:
+        try:
+            bars = yf.Ticker(symbol).history(start=start, interval='1d', auto_adjust=False,
+                                             actions=True, timeout=15)
+            if bars.empty or 'Close' not in bars or 'Stock Splits' not in bars:
+                continue
+            bars.index = pd.DatetimeIndex(bars.index).tz_localize(None).normalize()
+            ratios = pd.to_numeric(bars['Stock Splits'], errors='raise').fillna(0.)
+            if not bars.index.is_unique or not bars.index.is_monotonic_increasing:
+                continue
+            events = {d.date(): float(r) for d, r in ratios[ratios != 0].items()}
+            expected = {day: r for day, r in changes.items()
+                        if start <= day.isoformat() and day <= market_today(detect_market(ticker))}
+            if events != expected:
+                continue
+            close = pd.to_numeric(bars['Close'], errors='coerce').copy()
+            for day, ratio in events.items():
+                close.loc[close.index.date < day] *= ratio
+            close.attrs['portfolio_as_traded'] = True
+            return close
+        except Exception as exc:
+            logger.warning('無法核實 %s 的分割價序列：%s', symbol, exc)
+    return None

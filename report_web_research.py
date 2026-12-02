@@ -16,6 +16,7 @@ import logging
 import subprocess
 import time
 
+from ticker_market import tw_core
 from claude_cli import find_claude_cli, run_claude
 
 logger = logging.getLogger(__name__)
@@ -61,7 +62,7 @@ def _build_subagent_prompt(title, query_hint, ticker, stock_name):
 def _run_one_angle(angle, ticker, stock_name, is_us):
     """跑單一研究角度。回傳 (key, title, output_or_None)。"""
     key, title, tw_q, us_q = angle
-    sid = ticker.replace('.TW', '')
+    sid = ticker if is_us else tw_core(ticker)
     raw_q = us_q if is_us else tw_q
     try:
         query = raw_q.format(name=stock_name or ticker, sid=sid, tk=ticker)

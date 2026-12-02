@@ -136,15 +136,14 @@ def _portfolio_metrics(nav_df):
             exposed = returns[prev_mv.reindex(returns.index) > 0]
         else:
             exposed = returns
-        if len(exposed) < 6:
-            exposed = returns
 
         # 總報酬與最大回撤取自完整序列 —— 它們就該等於實際淨值走勢。
         equity = (1 + returns).cumprod()
         elapsed_days = len(returns)          # 年化用「經過的交易日」，不是「有部位的天數」
         can_annualize = elapsed_days >= _MIN_ANNUALIZE_DAYS
 
-        annual_vol = exposed.std() * np.sqrt(252) if can_annualize else None
+        risk_sample = len(exposed) >= _MIN_ANNUALIZE_DAYS
+        annual_vol = exposed.std() * np.sqrt(252) if risk_sample else None
         sharpe = None
         if can_annualize and annual_vol and annual_vol > 0:
             sharpe = (exposed.mean() * 252) / annual_vol
@@ -157,7 +156,7 @@ def _portfolio_metrics(nav_df):
             'annual_vol': annual_vol,
             'sharpe': sharpe,
             'mdd': drawdown.min(),
-            'win_rate': (exposed > 0).mean(),
+            'win_rate': (exposed > 0).mean() if len(exposed) else None,
             'can_annualize': can_annualize,
             'min_annualize_days': _MIN_ANNUALIZE_DAYS,
         }
@@ -177,13 +176,45 @@ def _txn_form(edit_txn=None):
     ticker = st.text_input("代號", value=(edit_txn['ticker'] if is_edit else ''),
                            key='pf_dlg_ticker', placeholder="2330 或 AAPL")
     c1, c2 = st.columns(2)
-    action = c1.radio("動作", options=['buy', 'sell'], horizontal=True,
-                      index=(1 if is_edit and edit_txn['action'] == 'sell' else 0),
-                      format_func=lambda a: '買進' if a == 'buy' else '賣出',
+    actions = {'buy': '買進', 'sell': '賣出', 'split': '分割／反分割'}
+    action = c1.radio("動作", options=list(actions), horizontal=True,
+                      index=list(actions).index(edit_txn['action']) if is_edit else 0,
+                      format_func=actions.__getitem__,
                       key='pf_dlg_action')
     _def_date = date.fromisoformat(edit_txn['date']) if is_edit else date.today()
     txn_date = c2.date_input("日期", value=_def_date, key='pf_dlg_date')
     c3, c4 = st.columns(2)
+    if action == 'split':
+        shares = c3.number_input("每 1 舊股換得的新股數", min_value=0., step=0.1,
+                                 value=float(edit_txn['shares']) if is_edit and edit_txn['action'] == 'split' else 1.,
+                                 format="%.8f", key='pf_split_ratio',
+                                 help="依券商或交易所公告輸入，日期為生效日。只適用沒有現金給付的分割。")
+        price = fee = tax = 0.
+        auto = False
+    else:
+        shares, price, auto, fee, tax = _trade_amount_fields(edit_txn, c3, c4)
+    note = st.text_input("備註", value=(edit_txn.get('note', '') if is_edit else ''),
+                         key='pf_dlg_note', placeholder="（選填）進場理由／公司行為公告來源")
+    if st.button("💾 更新" if is_edit else "💾 儲存", type='primary', key='pf_dlg_save'):
+        if auto and ps.detect_market(ticker) == 'tw':
+            fee, tax = ps.estimate_tw_costs(shares, price, action)
+        try:
+            if is_edit:
+                ps.update_transaction(edit_txn['id'], expected=edit_txn, ticker=ticker, action=action,
+                                      date=txn_date.isoformat(), shares=shares, price=price,
+                                      fee=fee, tax=tax, note=note)
+            else:
+                ps.add_transaction(ticker, action, txn_date, shares, price, fee=fee, tax=tax, note=note)
+        except (ValueError, KeyError, OSError) as exc:
+            st.error(str(exc))
+            return
+        st.session_state.pop('_pf_price_cache', None)
+        st.session_state.pop('_pf_history', None)
+        st.rerun()
+
+
+def _trade_amount_fields(edit_txn, c3, c4):
+    is_edit = edit_txn is not None
     shares = c3.number_input("股數", min_value=0.0, step=1000.0,
                              value=float(edit_txn['shares']) if is_edit else 1000.0,
                              key='pf_dlg_shares', help="含零股；台股 1 張 = 1000 股")
@@ -200,26 +231,7 @@ def _txn_form(edit_txn=None):
     tax = c6.number_input("交易稅", min_value=0.0, step=1.0,
                           value=float(edit_txn.get('tax', 0)) if is_edit else 0.0,
                           key='pf_dlg_tax', help="台股賣出證交稅 0.3%（買進填 0）")
-    note = st.text_input("備註", value=(edit_txn.get('note', '') if is_edit else ''),
-                         key='pf_dlg_note', placeholder="（選填）進場理由 / 標記")
-
-    if st.button("💾 更新" if is_edit else "💾 儲存", type='primary', key='pf_dlg_save'):
-        if auto and ps.detect_market(ticker) == 'tw':
-            fee, tax = ps.estimate_tw_costs(shares, price, action)
-        ok, err = ps.validate_transaction(ticker, action, txn_date, shares, price, fee, tax)
-        if not ok:
-            st.error(err)
-            return
-        if is_edit:
-            ps.update_transaction(edit_txn['id'], ticker=ticker, action=action,
-                                  date=txn_date.isoformat(), shares=shares, price=price,
-                                  fee=fee, tax=tax, note=note)
-        else:
-            ps.add_transaction(ticker, action, txn_date, shares, price,
-                               fee=fee, tax=tax, note=note)
-        st.session_state.pop('_pf_price_cache', None)   # 持股變了，清快取
-        st.session_state.pop('_pf_history', None)
-        st.rerun()
+    return shares, price, auto, fee, tax
 
 
 @st.dialog("➕ 新增交易")
@@ -385,7 +397,7 @@ def _render_history(txns):
     disp = pd.DataFrame([{
         '日期': t['date'],
         '代號': t['ticker'],
-        '動作': '買進' if t['action'] == 'buy' else '賣出',
+        '動作': {'buy': '買進', 'sell': '賣出', 'split': '分割比例'}.get(t['action'], t['action']),
         '股數': t['shares'],
         '成交價': t['price'],
         '手續費': t.get('fee', 0),
@@ -399,7 +411,7 @@ def _render_history(txns):
 
     # 刪除單筆（明確選取，低風險）
     labels = {t['id']: f"{t['date']}  {t['ticker']}  "
-                       f"{'買' if t['action'] == 'buy' else '賣'} "
+                       f"{dict(buy='買', sell='賣', split='分割').get(t['action'], t['action'])} "
                        f"{t['shares']:g} @ {t['price']:g}"
               for t in ordered}
     labels = distinct_labels(labels)
@@ -410,18 +422,31 @@ def _render_history(txns):
     if c2.button("編輯", icon=":material/edit:", key="pf_edit", disabled=(sel is None), width='stretch'):
         _edit_txn_dialog(next(t for t in ordered if t['id'] == sel))
     if c3.button("刪除", icon=":material/delete:", key='pf_delete', disabled=(sel is None), width='stretch'):
-        _delete_txn_dialog(sel, labels[sel])
+        st.session_state['_pf_pending_delete'] = (next(t for t in ordered if t['id'] == sel), labels[sel])
+    pending = st.session_state.get('_pf_pending_delete')
+    if pending:
+        _delete_txn_dialog(*pending)
 
 
-@st.dialog("刪除交易")
-def _delete_txn_dialog(txn_id, label):
+def _clear_pending_delete():
+    st.session_state.pop('_pf_pending_delete', None)
+
+
+@st.dialog("刪除交易", on_dismiss=_clear_pending_delete)
+def _delete_txn_dialog(transaction, label):
     st.write(label)
     st.caption("刪除後會重新計算持股與損益。")
     cancel, confirm = st.columns(2)
     if cancel.button("取消", key="pf_delete_cancel", width="stretch"):
+        _clear_pending_delete()
         st.rerun()
     if confirm.button("確認刪除", key="pf_delete_confirm", type="primary", width="stretch"):
-        ps.delete_transaction(txn_id)
+        try:
+            ps.delete_transaction(transaction['id'], expected=transaction)
+        except (ValueError, OSError) as exc:
+            st.error(str(exc))
+            return
+        _clear_pending_delete()
         st.session_state.pop('_pf_price_cache', None)
         st.session_state.pop('_pf_history', None)
         st.rerun()
@@ -431,18 +456,37 @@ def _delete_txn_dialog(txn_id, label):
 #  績效 / 淨值曲線（TWR）
 # ====================================================================
 
+def _load_split_history(ticker, first, events):
+    key = ('split_history', ticker, first, tuple(sorted(events.items())))
+    cache = st.session_state.setdefault('_pf_history', {})
+    if key not in cache:
+        cache[key] = pp.split_history(ticker, first, events)
+    return cache[key]
+
+
 def _render_performance(txns):
-    all_tickers = sorted({t['ticker'] for t in txns})
+    all_tickers = sorted({t['ticker'] for t in txns if t['action'] != 'split'})
     markets_present = [m for m in ('tw', 'us')
                        if any((t.get('market') or ps.detect_market(t['ticker'])) == m for t in txns)]
     bench_syms = [_BENCHMARK[m][0] for m in markets_present]
     history = _load_history(all_tickers + bench_syms)   # 併抓 benchmark；內含 spinner
+    changes = ps.transaction_changes(txns)
+    for tk in all_tickers:
+        first = min(t['date'] for t in txns if t['ticker'] == tk and t['action'] != 'split')
+        events = changes.get(tk, {})
+        if any(first < day.isoformat() <= date.today().isoformat() for day in events):
+            verified = _load_split_history(tk, first, events)
+            if verified is not None:
+                history[tk] = verified
     year = date.today().year
     for mkt in markets_present:
         bench_sym, bench_name = _BENCHMARK[mkt]
         bench = ps.nav_close_prices(history.get(bench_sym)).dropna()
-        nav_df = ps.build_nav_series(txns, history, mkt, market_dates=bench.index)
+        nav_df = ps.build_nav_series(txns, history, mkt, market_dates=bench.index, changes=changes)
         st.markdown(f"##### {_MARKET_LABEL[mkt]}")
+        if nav_df.attrs.get('share_issue'):
+            st.warning(f"暫停顯示績效：{nav_df.attrs['share_issue']}。")
+            continue
         missing = nav_df.attrs.get('missing_prices')
         if missing:
             details = '、'.join(f'{tk}（{missing[tk]}）' for tk in sorted(missing))
@@ -474,13 +518,13 @@ def _render_performance(txns):
             cc[3].metric("Sharpe",
                          f"{m['sharpe']:.2f}" if m.get('sharpe') is not None else "—")
             cc[4].metric("最大回撤", f"{m['mdd']:.2%}")
-            cc[5].metric("日勝率", f"{m['win_rate']:.1%}")
+            cc[5].metric("日勝率", f"{m['win_rate']:.1%}" if m['win_rate'] is not None else '—')
+            st.caption(f"日勝率計入 {m['n_exposed']} 個有部位的交易日。Sharpe 至少需要 {_MIN_ANNUALIZE_DAYS} 個有部位的交易日。")
             if not m.get('can_annualize'):
                 st.caption(
                     f"年化 CAGR / Sharpe 未顯示：僅 {m['n_periods']} 個交易日，"
                     f"不足 {m['min_annualize_days']} 日。短樣本年化會放大到失真"
-                    f"（例：8 日 +1.95% 會被年化成 +83.7%）。"
-                    f"日勝率只計有部位的 {m['n_exposed']} 日。")
+                    f"（例：8 日 +1.95% 會被年化成 +83.7%）。")
         else:
             _ytd_txt = f" · YTD {ytd:+.2%}" if ytd is not None else ""
             st.caption(f"總報酬 {(nav_df['nav'].iloc[-1] - 1):+.2%}{_ytd_txt}"
@@ -523,17 +567,25 @@ def render_portfolio():
         return
 
     section = section_nav("投資組合檢視", ["持倉概覽", "績效分析", "交易紀錄"], key='pf_section')
-    try:
-        holdings = ps.derive_holdings(txns)
-    except ValueError as e:
-        st.error(f"持股推導失敗：{e}")
-        st.caption("請從下方交易明細選擇一筆交易，編輯或刪除有問題的紀錄。")
-        _render_history(txns)
-        return
-
     if section == '交易紀錄':
         _render_history(txns)
-        closed = ps.closed_positions(txns)
+    changes, holdings, usable = {}, {}, []
+    for market in ('tw', 'us'):
+        market_trades = [t for t in txns if (t.get('market') or ps.detect_market(t['ticker'])) == market]
+        try:
+            market_changes = ps.transaction_changes(market_trades)
+            holdings.update(ps.derive_holdings(market_trades, as_of=ps.market_today(market), changes=market_changes))
+        except ValueError as exc:
+            st.warning(f"暫停估值{_MARKET_LABEL[market]}：{exc}。可在「交易紀錄」核對及修正。")
+            continue
+        changes.update(market_changes)
+        usable.extend(market_trades)
+    if not holdings:
+        st.caption("目前沒有可估值的已成交部位。")
+        return
+    txns = usable
+    if section == '交易紀錄':
+        closed = ps.closed_positions(txns, changes=changes)
         if closed:
             st.subheader(f"已清倉損益 · {len(closed)} 筆")
             for market in ('tw', 'us'):
@@ -553,9 +605,17 @@ def render_portfolio():
 
     open_pos = ps.open_positions(holdings)
     open_tickers = [r['ticker'] for r in open_pos]
+    # 最後同日賣出的標的即使已清倉也要取得那一場的前收。舊出場隨最新場次自然失效。
+    quote_tickers = set(open_tickers)
+    for market in ('tw', 'us'):
+        sales = [t for t in txns if t['action'] == 'sell' and
+                 (t.get('market') or ps.detect_market(t['ticker'])) == market]
+        if sales:
+            last_sale = max(t['date'] for t in sales)
+            quote_tickers.update(t['ticker'] for t in sales if t['date'] == last_sale)
     with st.container(horizontal=True, vertical_alignment='center', key='pf_overview_bar'):
         st.subheader("市場總覽", width='content')
-        if open_tickers and st.button("更新即時價", icon=":material/refresh:", key='pf_refresh_quotes',
+        if quote_tickers and st.button("更新即時價", icon=":material/refresh:", key='pf_refresh_quotes',
                                       help="台股盤中更新即時報價，美股更新近即時報價。"):
             st.session_state['_pf_live'] = True
             st.session_state['_pf_force_price'] = True
@@ -563,21 +623,24 @@ def render_portfolio():
     # ---- 報價（session 快取）----
     live = st.session_state.get('_pf_live', False)
     force = st.session_state.pop('_pf_force_price', False)
-    quotes, price_ts = _load_prices(open_tickers, live=live, force=force)
-    price_map = {t: q['price'] for t, q in quotes.items() if q.get('price') is not None}
+    quotes, price_ts = _load_prices(sorted(quote_tickers), live=live, force=force)
+    quote_days = {tk: pp.quote_day(q, ps.detect_market(tk)) for tk, q in quotes.items()}
+    price_map = {}
+    for tk, q in quotes.items():
+        # 股票已分割而市價仍在舊單位時，不得用新股數乘舊價格。
+        day = quote_days[tk]
+        recent_events = [d for d in changes.get(tk, {}) if d <= ps.market_today(ps.detect_market(tk))]
+        if recent_events and (day is None or max(recent_events) > day):
+            continue
+        if q.get('price') is not None:
+            price_map[tk] = q['price']
 
     by_market, valued = ps.summarize(holdings, price_map)
-    day_pnl_by_market = {}
-    for market in by_market:
-        positions = [r for r in valued if r['market'] == market]
-        if positions and all(r['current_price'] is not None
-                             and quotes.get(r['ticker'], {}).get('prev_close') not in (None, 0)
-                             for r in positions):
-            day_pnl_by_market[market] = sum(
-                r['shares'] * (r['current_price'] - quotes[r['ticker']]['prev_close'])
-                for r in positions)
+    day_pnl_by_market = {market: ps.daily_profit(txns, quotes, market, quote_days, changes)
+                         for market in by_market}
 
     _render_summary(by_market, day_pnl_by_market, valued, quotes)
+    st.caption('股數依已收錄的分割及手動換股紀錄調整。其他純分割請按券商通知登錄。損益未含現金股息或畸零股現金給付。')
     if not open_pos:
         st.info("持股已全數出清。可在「交易紀錄」查看歷次出場的已實現損益。")
         return
@@ -597,9 +660,14 @@ def render_portfolio():
                    if not p.get('entry_date') or p['entry_date'][:4] < str(_yr)]
     _hist = _load_history(_cross_year) if _cross_year else {}
     for p in open_pos:
-        ytd_map[p['ticker']] = ps.position_ytd(
-            p.get('entry_date'), p['avg_cost'], price_map.get(p['ticker']),
-            _hist.get(p['ticker']), _yr)
+        tk = p['ticker']
+        history = _hist.get(tk)
+        events = changes.get(tk, {})
+        if tk in _cross_year and any(date(_yr, 1, 1) <= day <= date.today() for day in events):
+            first = min(t['date'] for t in txns if t['ticker'] == tk and t['action'] != 'split')
+            history = _load_split_history(tk, first, events)
+        ytd_map[tk] = ps.position_ytd(p.get('entry_date'), p['avg_cost'], price_map.get(tk),
+                                     history, _yr, changes=events, as_of=quote_days.get(tk))
 
     st.subheader("持股明細")
     for market in ('tw', 'us'):
