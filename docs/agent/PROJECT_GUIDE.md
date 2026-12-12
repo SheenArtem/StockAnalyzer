@@ -7,7 +7,7 @@
 
 | Read | When |
 |---|---|
-| [CTA 研究規範](cta-research.md) | 所有 CTA 新報告、更新與重算，預設執行全套研究、交叉質疑、情境推演及驗證 |
+| [CTA 研究規範](cta-research.md)與[最終交付核對清單](cta-delivery.md) | 所有 CTA 新報告、更新與重算，先規劃證據與版次，再逐檔核對情報等級、量化驗證、限制及交付檔案 |
 | `docs/agent/llm-usage.md` | **任何呼叫 Claude CLI / LLM SDK 的程式碼**（新增、改 model / effort / timeout、換 provider）|
 | `docs/agent/data-sources.md` | 新增或修改任何資料抓取 / 快取 / fallback，或不確定某資料該從哪個來源拿 |
 | `docs/project_review_and_roadmap.md` Part 1 | 想重啟 tech debt 議題前（won't-fix 理由都在裡面）|
