@@ -4,6 +4,14 @@
 
 L 編號對應[來源與消息查核簿](cta-source-history.xlsx)。按[產業情報來源庫](cta-industry-sources.md)的維護規則增補地區及入口，保留舊編號。出版簡介等背景文件併入所屬來源。
 
+## 各市場的政策公告與執行
+
+搭配[來源庫 X 系列](cta-industry-sources.md)及[總經查核](cta-macro.md)。逐站用主管機關原文查，增減、延後、暫停、恢復、取消及修正同查。英文站與本地版引用同一文件合併同源。
+
+- 美國。分查聯準會的 `implementation note`、紐約聯準銀行的 `reserve management purchases`、`reinvestment purchases`、`operation period details`、`current schedule`、`results` 與財政部的 `daily treasury statement`、`quarterly refunding`。加查 `no purchases`、`pause`、`resume`、`revised`。中文搭配「準備金管理購債、儲備管理購債、國庫券、再投資」追查早期線索。
+- 台灣。查「理監事聯席會議決議、公開市場操作、定期存單標售、隔夜拆款、公債標售、發行及還本」並對照中央銀行與財政部的最新公告。
+- 日本。查「金融政策決定会合、長期国債買入れ、オファー、落札結果、変更、減額」，核對日本銀行操作日與交割日。歐元區查歐洲央行及相關國家央行的決議、資產到期及再投資公告。
+
 ## 如何從一則地方消息查到可用證據
 
 假設某地報紙稱「新廠延後」。先找原文中的地名、承租法人、工程名稱、原定里程碑和消息出處。再以當地文字查議會紀錄、園區公告、承包商或設備商的資料，辨別延期的是許可、土建、裝機、試產或客戶驗收。若只確認建照展延，便只能採信展延事實。量產和營收的變化另列假設，按主規範評級並追查。
