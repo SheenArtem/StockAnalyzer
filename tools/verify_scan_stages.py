@@ -5,6 +5,13 @@ stage marker is present. Any missing stage = silent scheduler failure -> loud
 log message + non-zero exit so Task Scheduler surfaces the failure instead of
 showing a bogus exit=0. (Discord ping removed 2026-07-06.)
 
+A stage without its success marker is reported in one of two groups (2026-12-14):
+  - Failed  = the stage ran (its done / FAILED / starting line is in the log)
+              but did not report success. Look at that stage's own output.
+  - Missing = no line from that stage at all, so cmd.exe never reached it.
+Before this split both were printed as "Missing", so a YouTube fetch that ran
+and exited 1 looked identical to a BAT section that was silently skipped.
+
 Catches the failure modes we've burned on:
   - 2026-04-20 exit=9009 (CJK REM breaks cmd.exe CP950 parsing)
   - 2026-04-23 BAT early stages all silently skipped (CJK REM again, different
@@ -17,7 +24,7 @@ Usage (from run_scanner.bat, AFTER "Scanner finished" echo, BEFORE exit /b):
 
 Exit code:
     0 = all expected stages present
-    1 = one or more stages missing
+    1 = one or more stages failed or missing
 """
 
 import re
@@ -90,6 +97,32 @@ EXPECTED_PUSH_MIN = 0
 PUSH_MARKER_RE = r'(Pushed: scan:|No changes to push)'
 
 
+def _stage_name(pattern):
+    """成功 pattern -> stage 名稱。
+
+    bat 的慣例是 `<名稱> starting` / `<名稱> done (...)` / `[FAIL] <名稱> FAILED exit=N`，
+    所以名稱就是成功 marker 在 done / started / finished 之前的部分：
+    r'\\] YT sync done \\(EC1=0 EC2=0 EC3=0\\)' -> 'YT sync'
+    """
+    marker = re.sub(r'\\(.)', r'\1', pattern.removeprefix(r'\]')).strip()
+    return re.split(r' (?:done|started|finished)\b', marker)[0]
+
+
+def _classify(pattern, tail):
+    """回傳 (狀態, 佐證)。狀態: 'ok' / 'failed' (有跑但沒成功) / 'missing' (完全沒跑到)。"""
+    if re.search(pattern, tail):
+        return 'ok', None
+    name = re.escape(_stage_name(pattern))
+    # 有結束行但不是成功：`YT sync done (EC1=1 EC2=0 EC3=0)`、`[FAIL] Universe price refresh FAILED exit=2`
+    ended = re.search(rf'\] (?:\[\w+\] )?({name} (?:done|finished|FAILED)\b[^\r\n]*)', tail)
+    if ended:
+        return 'failed', ended.group(1).strip()
+    # 有開始、沒有任何結束行：stage 跑到一半 BAT 就停了
+    if re.search(rf'\] {name} [^\r\n]*start', tail):
+        return 'failed', 'started, no completion line'
+    return 'missing', None
+
+
 def main():
     if not LOG_PATH.exists():
         print(f'[verify_scan_stages] FAIL - scanner.log not found at {LOG_PATH}')
@@ -105,35 +138,45 @@ def main():
     if not start_matches:
         # Scanner started echo never fired -> log rotation + first echo both
         # skipped. This is a critical BAT failure (matches the 2026-04-23 mode).
+        failed = []
         missing = [label for label, _ in REQUIRED_STAGES]
         push_count = 0
     else:
         last = start_matches[-1].start()
         line_start = log_text.rfind('\n', 0, last) + 1
         tail = log_text[line_start:]
-        missing = [label for label, pat in REQUIRED_STAGES if not re.search(pat, tail)]
+        failed, missing = [], []
+        for label, pat in REQUIRED_STAGES:
+            status, evidence = _classify(pat, tail)
+            if status == 'failed':
+                failed.append((label, evidence))
+            elif status == 'missing':
+                missing.append(label)
         push_count = len(re.findall(PUSH_MARKER_RE, tail))
 
-    if not missing and push_count >= EXPECTED_PUSH_MIN:
+    if not failed and not missing and push_count >= EXPECTED_PUSH_MIN:
         print(f'[verify_scan_stages] OK: all {len(REQUIRED_STAGES)} stages + {push_count} pushes')
         return 0
 
     problems = []
+    if failed:
+        problems.append(f'Failed {len(failed)}/{len(REQUIRED_STAGES)} BAT stages '
+                        '(ran, but did not report success):')
+        for label, evidence in failed:
+            problems.append(f'  - {label}: {evidence}')
+        problems.append("See each failed stage's own output above in scanner.log.")
     if missing:
-        problems.append(f'Missing {len(missing)}/{len(REQUIRED_STAGES)} BAT stages:')
+        problems.append(f'Missing {len(missing)}/{len(REQUIRED_STAGES)} BAT stages '
+                        '(never ran, no line from the stage):')
         for label in missing:
             problems.append(f'  - {label}')
+        problems.append('Likely causes: BAT parsing error (CP950/CJK), scanner silent exit, '
+                        'or an entire stage skipped. Check scanner.log.')
     if push_count < EXPECTED_PUSH_MIN:
         problems.append(f'Only {push_count} scan push(es) detected (expected >= {EXPECTED_PUSH_MIN})')
 
     ts = datetime.now().strftime('%Y-%m-%d %H:%M')
-    msg = (
-        f'[verify_scan_stages] FAIL - {ts}\n'
-        + '\n'.join(problems)
-        + '\nLikely causes: BAT parsing error (CP950/CJK), scanner silent exit, '
-        'or an entire stage skipped. Check scanner.log.'
-    )
-    print(msg)
+    print(f'[verify_scan_stages] FAIL - {ts}\n' + '\n'.join(problems))
     return 1
 
 

@@ -530,7 +530,7 @@ REM ------------------------------------------------------------
 python tools\verify_scan_stages.py >> scanner.log 2>&1
 set POST_EXIT=%ERRORLEVEL%
 if not "%POST_EXIT%"=="0" (
-    call :log "[FAIL] verify_scan_stages detected missing stages exit=%POST_EXIT%"
+    call :log "[FAIL] verify_scan_stages reported failed or missing stages exit=%POST_EXIT%"
     REM Only promote post-check failure to PY_EXIT if scanner itself reported success
     REM (do not mask an already-failing scanner exit code).
     if "%PY_EXIT%"=="0" set PY_EXIT=%POST_EXIT%

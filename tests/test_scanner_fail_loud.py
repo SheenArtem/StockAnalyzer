@@ -96,6 +96,79 @@ def test_verifier_rejects_missing_breadth_stage(monkeypatch, tmp_path, capsys):
     assert 'TW breadth panel done' in capsys.readouterr().out
 
 
+def test_verifier_reports_a_stage_that_ran_and_failed_as_failed_not_missing(
+    monkeypatch, tmp_path, capsys
+):
+    """2026-12-13、12-14 的實況：YT 字幕抓取有跑但 EC1=1，Scanner 因此 exit=1。
+
+    改版前這兩個 stage 都被印成 Missing，跟「整段 BAT 被 cmd.exe 跳過」長得一模一樣。
+    """
+    ran_but_failed = {
+        'YT sync done (EC1=0 EC2=0 EC3=0)': 'YT sync done (EC1=1 EC2=0 EC3=0)',
+        'Scanner finished (exit=0)': 'Scanner finished (exit=1)',
+    }
+    markers = [ran_but_failed.get(m, m) for m in SUCCESS_MARKERS]
+
+    assert _run_verifier(monkeypatch, tmp_path, markers) == 1
+    out = capsys.readouterr().out
+    assert f'Failed 2/{len(SUCCESS_MARKERS)} BAT stages' in out
+    assert '  - YT sync done: YT sync done (EC1=1 EC2=0 EC3=0)' in out
+    assert '  - Scanner finished (exit=0): Scanner finished (exit=1)' in out
+    assert 'Missing' not in out
+
+
+def test_verifier_reports_a_bat_failure_line_as_failed(monkeypatch, tmp_path, capsys):
+    """只在成功時才印 done 的 stage，失敗時 bat 印的是 `[WARN] <名稱> FAILED exit=N`。"""
+    markers = [
+        '[WARN] TW breadth panel FAILED exit=1' if 'TW breadth' in m else m
+        for m in SUCCESS_MARKERS
+    ]
+
+    assert _run_verifier(monkeypatch, tmp_path, markers) == 1
+    out = capsys.readouterr().out
+    assert '  - TW breadth panel done: TW breadth panel FAILED exit=1' in out
+    assert 'Missing' not in out
+
+
+def test_verifier_reports_a_stage_that_started_but_never_finished_as_failed(
+    monkeypatch, tmp_path, capsys
+):
+    markers = [
+        'YT sync Stage 1 fetch starting' if m.startswith('YT sync done') else m
+        for m in SUCCESS_MARKERS
+    ]
+
+    assert _run_verifier(monkeypatch, tmp_path, markers) == 1
+    out = capsys.readouterr().out
+    assert '  - YT sync done: started, no completion line' in out
+    assert 'Missing' not in out
+
+
+def test_verifier_reports_a_stage_that_never_ran_as_missing_not_failed(
+    monkeypatch, tmp_path, capsys
+):
+    markers = [m for m in SUCCESS_MARKERS if 'TW breadth' not in m]
+
+    assert _run_verifier(monkeypatch, tmp_path, markers) == 1
+    out = capsys.readouterr().out
+    assert f'Missing 1/{len(SUCCESS_MARKERS)} BAT stages' in out
+    assert '  - TW breadth panel done' in out
+    assert 'Failed' not in out
+
+
+@pytest.mark.parametrize(('label', 'pattern'), verifier.REQUIRED_STAGES)
+def test_every_required_stage_logs_a_starting_line_in_the_bat(label, pattern):
+    """verifier 靠 bat 的 `<名稱> ...start` 行分辨「有跑到」與「完全沒跑」。
+
+    bat 若改掉這個命名慣例，跑到一半就停的 stage 會退回被報成 Missing，所以在這裡釘住。
+    """
+    name = verifier._stage_name(pattern)
+    rx = re.compile(rf'{re.escape(name)} .*start')
+    assert any(rx.match(m) for m in _bat_log_markers()), (
+        f'REQUIRED_STAGES 的 {label!r} 推得的 stage 名稱 {name!r} 在 run_scanner.bat 的 '
+        f'call :log 裡找不到對應的 starting 行')
+
+
 @pytest.mark.parametrize(
     ('command', 'exit_var', 'success_marker'),
     (
