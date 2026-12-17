@@ -96,5 +96,5 @@
 1. 每次驗收前在本場紀錄列出待交付的 report_id，D5 讀回通過才標為待同步並於同場辦理。每場也從最新紀錄、工作進度和本機索引核對指示後漏同步、上次待核或中斷的版本。保留原版與所有附件。沒有新版或待辦時不發布，不批次回補歷史報告。
 2. 逐版核對股別、正式版本、索引、HTML 與同名 PDF 的 SHA-256 和公開內容。若有私密資料、未授權附件連結或版本不符，停止該版同步並在 ORCA 示警。Excel 查核簿、證據包、索引檔、研究資料、草稿及追蹤紀錄只留本機。
 3. 先核對本機 sa-reports 工作區的來源為 GitHub SheenArtem/sa-reports，讀取最新 origin/main 與網站。按 report_id 比對遠端兩檔雜湊和首頁連結。已相同只驗證上線，缺件只補缺件，同名異內容不可覆寫。以乾淨且與遠端一致的 main 為基準，有其他變動時另用隔離副本，保留既有工作。只允許新增 cta/<report_id>.html、cta/<report_id>.pdf 和更新 index.html 對應 CTA 卡片、必要計數，沿用版型和排序，保留其他內容。不可直接執行會全量複製的 tools/publish_reports.py 或其試跑。
-4. 提交前逐檔核實差異，推送前確認僅包含授權變更。只在 sa-reports 提交並一般推送至 main，禁止強推。若遠端並行變動，重新讀取並核對差異。讀回遠端提交和兩檔，再核對 https://sheenartem.github.io/sa-reports/ 首頁卡片及 HTML、PDF 公開連結與該版本內容。
-5. 在 runs/ 及 latest.md 逐版保留本機驗收、同步狀態、雜湊、提交、網址、查核時間及下一查核點。ORCA 回報公開連結與結果。推送成功但網站未核實列「已推送，待驗證」，失敗或受阻立即說明原因並保留未決。下場先查遠端與網站再續辦，避免重複提交，不因此重做研究或中斷其他股票查核。
+4. 提交前逐檔核實差異，推送前確認僅包含授權變更。只在 sa-reports 提交並一般推送至 main，禁止強推。若遠端並行變動，重新讀取並核對差異。讀回遠端提交和兩檔，再核對 https://sheenartem.github.io/sa-reports/ 首頁卡片及 HTML、PDF 公開連結與該版本內容。核對內容與雜湊一律讀原始網址 `https://sheenartem.github.io/sa-reports/cta/<report_id>.html` 及同名 PDF，首頁卡片的 href 維持 `cta/<report_id>.html`。
+5. 在 runs/ 及 latest.md 逐版保留本機驗收、同步狀態、雜湊、提交、網址、查核時間及下一查核點。ORCA 回報公開連結與結果。ORCA 與 latest.md 供人點選的網頁連結用 `https://sheenartem.github.io/sa-reports/#cta/<report_id>.html`，開啟後上方有返回總覽和 PDF。這個網址讀到的是首頁，不可用來核對內容或雜湊，也不可寫進首頁卡片。推送成功但網站未核實列「已推送，待驗證」，失敗或受阻立即說明原因並保留未決。下場先查遠端與網站再續辦，避免重複提交，不因此重做研究或中斷其他股票查核。
