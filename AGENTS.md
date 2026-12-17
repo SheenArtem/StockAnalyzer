@@ -9,6 +9,8 @@ tool-specific adapters import it and own no project rules.
 - Before reviewing, changing, running, or testing application, scanner, scheduler, cache, or report
   code, read `docs/agent/PROJECT_GUIDE.md`.
 - For every CTA report, update or recalculation, follow `docs/agent/cta-research.md` by default.
+- For CTA watch sessions or recovery on another computer, start with
+  `docs/agent/cta-watch/RESTORE.md` even if the local handoff has not been restored.
 - Before any code that calls Claude CLI or an LLM SDK, read `docs/agent/llm-usage.md`. Model, effort,
   timeout, and provider choices are prescribed there.
 - Before changing a fetcher, data source, cache, fallback, market classification, panel, or date

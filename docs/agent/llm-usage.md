@@ -18,6 +18,8 @@
 
 ### CTA 模型與推理強度
 
+僅既有四檔 ET0945 與 ET1845 的型號、強度、分工及週額處理依[兩場派工指引](cta-watch/model_router/README.md)。Fable 週額確認用滿才啟用 Astra 與 AGY，重置後新批次恢復。AGY 週額用滿先評估協作必要性與 Opus 適用性，保留未完成旗艦工作。其他任務仍依本節。
+
 - [CTA 工作](cta-research.md)可同時用兩家最新、能力最強且已獲授權的研究模型。開始前分別核對供應商與目前工具實際提供的版本和推理級別。在 ORCA 可用 `orca agent models --agent codex --json` 和 `orca agent models --agent claude --json`。核對指定模型的 `efforts`，不可只取清單第一項、預設值或依版本數字跨系列比較。
 - 2026-12-12 在 ORCA 核對的範例為 Codex `gpt-6.3-astra` 搭配 `ultra`，Claude Code `claude-fable-5-2` 搭配 `max`。Astra 指定 `ultra`，不得降為 `max`。`persistent` 是持續工作模式。Claude 的聊天模式與 CLI 的 `--effort` 分開核對。後繼旗艦依工具支援的最高推理級別選用。既有排程若固定型號，另核對已儲存參數，升版依排程授權辦理。
 - 兩家可分工，沒有固定主備順序。模型或最高級別不可用時揭露受影響的工作與尚未驗證處，不自動降低等級或冒稱雙方已查核。Claude 工作因工作階段限額暫停時保留進度，等額度恢復再續做，改派需另獲授權。只在既有授權和額度內執行。
