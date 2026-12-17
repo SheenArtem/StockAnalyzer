@@ -101,7 +101,10 @@ with st.sidebar:
             _tools = str(_P(__file__).resolve().parent / "tools")
             if _tools not in _sys.path:
                 _sys.path.insert(0, _tools)
-            from publish_reports import publish as _publish_reports
+            import importlib as _importlib
+            import publish_reports as _publisher
+            # App 長時間常駐，重新載入才不會用記憶體裡的舊版型蓋掉公開主頁。
+            _publish_reports = _importlib.reload(_publisher).publish
             with st.spinner("同步報告中（複製 + 重生 index + push）..."):
                 _res = _publish_reports()
             if _res['ok']:
@@ -225,7 +228,7 @@ with st.sidebar:
     if st.button("快取健康度", key="cache_health_btn", icon=":material/storage:", width="stretch"):
         _show_cache_health()
 
-    st.caption("Version: v2026.12.02.1")
+    st.caption("Version: v2026.12.17.1")
 
 # 自動選股 2026-05-23 從 UI 移除（daily scheduler 已停 QM/Value/Mode D，
 # UI 顯示會 stale）

@@ -2,6 +2,7 @@
 
 把 data/ai_reports + data/macro_reports 的 *.html 複製到 sa-reports repo 的
 ai/ 與 macro/ 子資料夾，另同步 CTA 目錄收錄的網頁與 PDF，重生封面頁後發佈。
+報告在封面頁內開啟，返回列由封面頁提供，報告檔維持原樣。
 認證走 git credential manager (使用者已快取的 GitHub 帳號)，不需要 token。
 
 用法:
@@ -109,6 +110,64 @@ def _source_pages(category, directory):
     return [(path, None) for path in directory.glob('*.html')]
 
 
+# 封面頁內開啟報告的檢視框。CTA 自動同步會比對報告雜湊，返回列不可寫進報告檔。
+VIEWER_CSS = """
+#viewer{position:fixed;inset:0;display:flex;flex-direction:column;background:#0e1116}
+#viewer[hidden]{display:none}
+#viewer .bar{display:flex;align-items:center;gap:14px;padding:8px 16px;border-bottom:1px solid #21262d;font-size:14px}
+#viewer span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#8b949e}
+#viewer a{color:#8b949e;white-space:nowrap;text-decoration:none}
+#viewer .back{background:#1f6feb;color:#fff;font-weight:600;padding:5px 12px;border-radius:6px}
+#viewer iframe{flex:1;width:100%;border:0;background:#fff}
+html:has(#viewer:not([hidden])){overflow:hidden}
+body:has(#viewer:not([hidden]))>:not(#viewer){visibility:hidden}
+"""
+VIEWER_HTML = """<div id="viewer" hidden><div class="bar"><a class="back" href="#home">← 回總覽</a><span></span><a class="pdf" target="_blank">PDF</a><a class="raw" target="_blank">單獨開啟</a></div></div>
+<script>
+(() => {
+  const viewer = document.getElementById('viewer'), label = viewer.querySelector('span');
+  const pdf = viewer.querySelector('.pdf'), raw = viewer.querySelector('.raw');
+  const root = new URL('.', location.href).href, homeTitle = document.title;
+  const reports = new Map();
+  // 原始檔的卡片網址不變，只在瀏覽器內改成 #路徑，開新分頁或複製連結也會有返回列。
+  for (const card of document.querySelectorAll('a.card, a.latest')) {
+    const path = card.getAttribute('href');
+    const name = card.querySelector('.t')?.textContent ?? card.textContent;
+    const when = card.querySelector('.s')?.textContent.split(' · ')[0] ?? '';
+    card.href = '#' + path;
+    reports.set(card.hash, {path, name: `${name}　${when}`.trim()});
+  }
+  function show() {
+    viewer.querySelector('iframe')?.remove();
+    const report = reports.get(location.hash);  // 只開封面頁列出的報告
+    viewer.hidden = !report;
+    document.title = report ? report.name : homeTitle;
+    if (!report) return;
+    label.textContent = report.name;
+    raw.href = report.path;
+    pdf.hidden = !report.path.startsWith('cta/');  // 只有 CTA 附同名 PDF
+    pdf.href = report.path.replace('.html', '.pdf');
+    const frame = document.createElement('iframe');
+    frame.title = report.name;
+    frame.src = report.path;
+    frame.onload = () => {
+      const doc = frame.contentDocument;
+      // 報告內的外部連結改開新分頁，許多網站不允許被嵌入。
+      doc?.addEventListener('click', event => {
+        const link = event.target.closest?.('a[href]');
+        if (!link || link.href.split('#')[0] === doc.URL.split('#')[0]) return;
+        link.target = link.href === root ? '_top' : '_blank';
+      }, true);
+      frame.contentWindow.focus();
+    };
+    viewer.append(frame);
+  }
+  addEventListener('hashchange', show);
+  show();
+})();
+</script>"""
+
+
 def build_index(publish_repo: Path) -> str:
     """掃 publish_repo 下各子資料夾的 *.html，產生深色封面頁。
 
@@ -185,14 +244,14 @@ h2 .latest:hover{{background:#388bfd}}
 .card:hover{{border-color:#388bfd;background:#1c2230}}
 .card .t{{font-weight:600;font-size:16px}}
 .card .s{{color:#8b949e;font-size:12px;margin-top:4px}}
-.cta{{margin-bottom:28px}}.cta .grid{{grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr))}}
-</style></head><body>
+.cta{{margin-bottom:28px}}.cta .grid{{grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr))}}{VIEWER_CSS}</style></head><body>
 <h1>StockAnalyzer Reports</h1>
 <div class="meta">{html.escape(meta)}</div>
 {cta_section}
 <div class="cols">
 {cols_html}
 </div>
+{VIEWER_HTML}
 </body></html>"""
 
 
