@@ -9,12 +9,14 @@
         常規盤實測延遲數秒（近即時，非早年那句「15 分鐘延遲」）；盤前/盤後最新價取
         1 分 K 棒最後一根非空收盤（Yahoo meta 不給 pre/postMarketPrice 標量）。
   歷史價 get_price_history(tickers)：load_and_resample 的 df_day Close（供 Phase 3 NAV）。
+  績效最新估值日缺價 performance_quotes：只接受同日正常盤報價，供當次暫估。
 
 回傳 quote schema（每檔一個 dict）：
     {'price', 'prev_close', 'change_pct'(小數), 'currency'('TWD'|'USD'),
      'source'('mis.twse'|'yahoo'|'eod'|'none'), 'market_state', 'name', 'asof'}
 """
 import logging
+import math
 import time
 from datetime import datetime, time as market_time, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -179,14 +181,24 @@ def get_us_quotes(tickers: list) -> dict:
     for t in [t for t in tickers if t]:
         try:
             result = _yahoo_chart_result(t)
-        except (requests.RequestException, ValueError) as e:
+        except (requests.RequestException, ValueError, TypeError, AttributeError, KeyError) as e:
             logger.warning("yahoo v8 chart %s failed: %s", t, e)
             continue
-        if not result or not result.get('meta'):
+        if not isinstance(result, dict) or not result.get('meta'):
             logger.warning("yahoo v8 chart %s: no chart.result/meta in response "
                            "-- 該檔無報價（可能被擋或代號無效）", t)
             continue
-        picked = _pick_us_price(result, now)
+        meta = result['meta']
+        if not isinstance(meta, dict) or meta.get('symbol', t) != t:
+            logger.warning("yahoo v8 chart %s: 回應代號不符，捨棄報價", t)
+            continue
+        try:
+            picked = _pick_us_price(result, now)
+            regular = (meta.get('currentTradingPeriod') or {}).get('regular') or {}
+            regular_end = regular.get('end')
+        except (TypeError, ValueError, OverflowError, AttributeError) as exc:
+            logger.warning("yahoo v8 chart %s: 無法解析報價 %s", t, exc)
+            continue
         if picked['price'] is None:
             logger.warning("yahoo v8 chart %s: 回應有 meta 但取不到價格 -- 該檔無報價", t)
             continue
@@ -200,6 +212,13 @@ def get_us_quotes(tickers: list) -> dict:
             'name': picked['name'],
             'asof': picked['asof'],
         }
+        # 概覽可能選了盤前／盤後成交。績效要保留同一份回應的正常盤價格和時間。
+        if (meta.get('symbol') == t and meta.get('currency') == 'USD'
+                and meta.get('exchangeTimezoneName') == 'America/New_York'
+                and meta.get('instrumentType') in ('EQUITY', 'ETF')):
+            out[t]['regular_price'] = meta.get('regularMarketPrice')
+            out[t]['regular_asof'] = meta.get('regularMarketTime')
+            out[t]['regular_end'] = regular_end
     return out
 
 
@@ -224,6 +243,7 @@ def get_tw_quotes(tickers: list) -> dict:
             'change_pct': _pct(price, prev),
             'currency': 'TWD',
             'source': 'mis.twse',
+            'price_source': q.get('price_source'),
             'market_state': 'REGULAR',
             'name': q.get('name'),      # mis.twse payload 的 n（簡稱）
             'asof': ' '.join(filter(None, (q.get('date'), q.get('time')))) or None,
@@ -274,6 +294,70 @@ def can_reuse_eod_prices(prices, fetched_epoch):
 def _regular_us_symbol(ticker):
     # Yahoo 的特殊代號也含外國交易所、期貨與全天候資產，這些不共用紐約股票時段。
     return ticker.isascii() and ticker.isalpha()
+
+
+def performance_session(market):
+    """最新可估值日的上限及是否過了結算時間。仍需逐檔核對資料源時間。"""
+    now = _now_epoch()
+    settled = _latest_possible_close(market, now)
+    day = settled or datetime.fromtimestamp(now, ZoneInfo(_MARKET_OPEN[market][0])).date()
+    return day, settled is not None
+
+
+def _performance_price(quote, market, day, now):
+    """盤中只用近期成交，盤後只用正常盤收盤那一分鐘的報價。"""
+    zone, opens = _MARKET_OPEN[market]
+    tz = ZoneInfo(zone)
+    try:
+        if market == 'us' and quote.get('source') == 'yahoo':
+            price = quote['regular_price']
+            stamp = datetime.fromtimestamp(quote['regular_asof'], tz)
+            end = datetime.combine(day, market_time(16), tz)
+            if quote.get('regular_end'):
+                reported = datetime.fromtimestamp(quote['regular_end'], tz)
+                if reported.date() == day and opens < reported.time() < end.time():
+                    end = reported  # 提早收盤
+        elif (market == 'tw' and quote.get('source') == 'mis.twse'
+              and quote.get('price_source') in ('z', 'pz')):
+            price = quote['price']
+            stamp = datetime.strptime(quote['asof'], '%Y-%m-%d %H:%M:%S').replace(tzinfo=tz)
+            end = datetime.combine(day, market_time(13, 30), tz)
+        else:
+            return None
+        if isinstance(price, bool):
+            return None
+        price = float(price)
+        if not math.isfinite(price) or price <= 0:
+            return None
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return None
+    if stamp.date() != day or stamp.time() < opens or stamp.timestamp() > now:
+        return None
+    if now >= end.timestamp():
+        if not end <= stamp < end + timedelta(minutes=1):
+            return None
+    elif now - stamp.timestamp() > INTRADAY_CACHE_TTL:
+        return None
+    return price
+
+
+def performance_quotes(tickers, market, day, cached):
+    """複用概覽的正常盤報價，只查缺的代號。cached 是獨立的報價暫存，不含日線。"""
+    now = _now_epoch()
+    need = [t for t in tickers if _performance_price(cached.get(t, {}), market, day, now) is None]
+    if need:
+        try:
+            if market == 'us':
+                cached.update(get_us_quotes(need))
+            elif mis_twse_client.is_tw_trading_hours(datetime.fromtimestamp(now, ZoneInfo('Asia/Taipei'))):
+                cached.update(get_tw_quotes(need))
+        except (requests.RequestException, TypeError, ValueError, KeyError, AttributeError) as exc:
+            logger.warning("績效即時報價失敗 %s %s: %s", market, need, exc)
+    if day != performance_session(market)[0]:  # 查價期間可能跨過開盤
+        return {}
+    now = _now_epoch()
+    return {t: price for t in tickers
+            if (price := _performance_price(cached.get(t, {}), market, day, now)) is not None}
 
 
 def quote_day(quote, market):
@@ -366,15 +450,8 @@ def get_price_history(tickers) -> dict:
         t = normalize_ticker(t)
         if not t or t in out:
             continue
-        try:
-            _name, df, _week, _meta = load_and_resample(t)
-        except Exception as e:
-            logger.warning("history load_and_resample %s failed: %s", t, e)
-            continue
-        if df is not None and not getattr(df, 'empty', True) and 'Close' in df.columns:
-            s = df['Close'].dropna()
-            if len(s):
-                out[t] = s
+        # 與概覽同樣用美東收盤日檢查日線，避免剛寫過的舊檔命中台股盤中快取。
+        _eod_quote(t, history_out=out)
     return out
 
 

@@ -228,7 +228,7 @@ with st.sidebar:
     if st.button("快取健康度", key="cache_health_btn", icon=":material/storage:", width="stretch"):
         _show_cache_health()
 
-    st.caption("Version: v2026.12.17.1")
+    st.caption("Version: v2026.12.18.1")
 
 # 自動選股 2026-05-23 從 UI 移除（daily scheduler 已停 QM/Value/Mode D，
 # UI 顯示會 stale）

@@ -84,23 +84,42 @@ def _load_prices(tickers, live, force):
     started = datetime.now().timestamp()
     history = {}
     prices = pp.get_current_prices(tickers, live=live, history_out=history) if tickers else {}
-    st.session_state.setdefault('_pf_history', {}).update(history)
+    if history:
+        _history_cache(history).update(history)
     ts = datetime.now()
     st.session_state['_pf_price_cache'] = {'key': key, 'prices': prices, 'ts': ts, 'started': started}
     return prices, ts
 
 
-def _load_history(tickers):
-    """歷史收盤 Series，per-ticker session 快取（只抓沒抓過的，抓不到記 None 不重抓）。
-    回 {ticker: pandas.Series}（只含抓到的）。YTD 與 NAV 共用，避免不同 ticker set 互相洗快取。"""
-    want = list(dict.fromkeys(t for t in tickers if t))
+def _history_cache(tickers):
+    """開盤、結算或缺價重試時間到時，僅清除受影響代號的舊日線。"""
     cache = st.session_state.setdefault('_pf_history', {})
+    retry = cache.get('retry_after', {})
+    now = datetime.now().timestamp()
+    markets = {t: ps.detect_market(t) for t in tickers}
+    sessions = {market: pp.performance_session(market) for market in set(markets.values())}
+    for t, market in markets.items():
+        session = sessions[market]
+        if cache.get(('session', t), session) != session or (t in retry and now >= retry[t]):
+            retry.pop(t, None)
+            cache.pop(t, None)
+            for key in list(cache):
+                if isinstance(key, tuple) and key[:2] == ('split_history', t):
+                    del cache[key]
+        cache['session', t] = session
+    return cache
+
+
+def _load_history(tickers):
+    """年初至今報酬與績效共用日線。回傳有歷史收盤價的代號與序列。"""
+    want = list(dict.fromkeys(t for t in tickers if t))
+    cache = _history_cache(want)
     missing = [t for t in want if t not in cache]
     if missing:
         with st.spinner(f"載入 {len(missing)} 檔歷史價（算 YTD / 淨值曲線）…"):
             fetched = pp.get_price_history(missing)
         for t in missing:
-            cache[t] = fetched.get(t)   # None = 抓不到，記錄避免每次 rerun 重抓
+            cache[t] = fetched.get(t)
     return {t: cache[t] for t in want if cache.get(t) is not None}
 
 
@@ -464,13 +483,70 @@ def _load_split_history(ticker, first, events):
     return cache[key]
 
 
-def _render_performance(txns):
+def _performance_nav(txns, history, market, bench, changes, holdings):
+    """先依日線驗證整段持倉。僅最新估值日缺價可用同日正常盤報價再估一次。"""
+    def calculate(prices):
+        return ps.build_nav_series(txns, prices, market, market_dates=bench.index, changes=changes)
+
+    nav = calculate(history)
+    missing = nav.attrs.get('missing_prices', {})
+    if missing:
+        day, _ = pp.performance_session(market)
+        if any(d != day for d in missing.values()):
+            return nav, []  # 歷史缺口不可用現在的報價跨日回填。
+    elif not nav.empty and holdings:
+        # 全部持股都落後同一天時，原曲線只會停在前一日，並不會列出 missing_prices。
+        later = bench.index[bench.index > nav.index[-1]]
+        if len(later) != 1 or later[0].date() != pp.performance_session(market)[0]:
+            return nav, []
+        day = later[0].date()
+    else:
+        return nav, []
+    # 完全沒日線的新持股會先觸發缺價檢查，同日其他持股的缺口也要一併處理。
+    needed = set(missing)
+    for pos in ps.open_positions(holdings or {}):
+        tk = pos['ticker']
+        if pos['market'] != market or pos['entry_date'] > day.isoformat() or tk in needed:
+            continue
+        if pd.isna(ps.nav_close_prices(history.get(tk)).get(pd.Timestamp(day))):
+            needed.add(tk)
+    needed = sorted(needed)
+    if not needed:
+        return nav, []
+
+    cache = st.session_state.setdefault('_pf_history', {})
+    retry = cache.setdefault('retry_after', {})
+    quotes = cache.setdefault(('quotes', market, day), {})
+    overview = st.session_state.get('_pf_price_cache', {}).get('prices', {})
+    for tk in needed:
+        retry.setdefault(tk, datetime.now().timestamp() + pp.INTRADAY_CACHE_TTL)
+        if tk in overview:
+            quotes.setdefault(tk, overview[tk])
+    prices = pp.performance_quotes(needed, market, day, quotes)
+    if len(prices) != len(needed):
+        nav.attrs['unavailable_quotes'] = sorted(set(needed) - prices.keys())
+        return nav, []
+
+    # 不改動共用的日線、年初至今報酬或分割驗證標記。重走原本所有逐日檢查。
+    amended = history.copy()
+    for tk, price in prices.items():
+        series = ps.nav_close_prices(history.get(tk))
+        series.loc[pd.Timestamp(day)] = price
+        amended[tk] = series
+    estimated = calculate(amended)
+    if estimated.empty or estimated.index[-1].date() != day:
+        return nav, []
+    return estimated, needed
+
+
+def _render_performance(txns, *, holdings=None, changes=None):
     all_tickers = sorted({t['ticker'] for t in txns if t['action'] != 'split'})
     markets_present = [m for m in ('tw', 'us')
                        if any((t.get('market') or ps.detect_market(t['ticker'])) == m for t in txns)]
     bench_syms = [_BENCHMARK[m][0] for m in markets_present]
     history = _load_history(all_tickers + bench_syms)   # 併抓 benchmark；內含 spinner
-    changes = ps.transaction_changes(txns)
+    if changes is None:
+        changes = ps.transaction_changes(txns)
     for tk in all_tickers:
         first = min(t['date'] for t in txns if t['ticker'] == tk and t['action'] != 'split')
         events = changes.get(tk, {})
@@ -482,12 +558,15 @@ def _render_performance(txns):
     for mkt in markets_present:
         bench_sym, bench_name = _BENCHMARK[mkt]
         bench = ps.nav_close_prices(history.get(bench_sym)).dropna()
-        nav_df = ps.build_nav_series(txns, history, mkt, market_dates=bench.index, changes=changes)
+        nav_df, estimated = _performance_nav(txns, history, mkt, bench, changes, holdings)
         st.markdown(f"##### {_MARKET_LABEL[mkt]}")
         if nav_df.attrs.get('share_issue'):
             st.warning(f"暫停顯示績效：{nav_df.attrs['share_issue']}。")
             continue
         missing = nav_df.attrs.get('missing_prices')
+        unavailable = nav_df.attrs.get('unavailable_quotes')
+        if unavailable:
+            st.caption(f"{'、'.join(unavailable)} 缺少可核對的同日正常盤報價，無法暫估。")
         if missing:
             details = '、'.join(f'{tk}（{missing[tk]}）' for tk in sorted(missing))
             st.warning(f"缺少估值所需的歷史收盤價，暫停顯示{_MARKET_LABEL[mkt]}績效。"
@@ -498,6 +577,10 @@ def _render_performance(txns):
             continue
         start, end = nav_df.index[0], nav_df.index[-1]
         period_notes = [f"績效期間 {start:%Y-%m-%d} 至 {end:%Y-%m-%d}"]
+        if estimated:
+            source = 'Yahoo 正常盤' if mkt == 'us' else '證交所盤中'
+            period_notes.append(f"{end:%Y-%m-%d} 的{'、'.join(estimated)} 缺日線收盤價，"
+                                f"本頁績效以 {source}即時報價暫估，未寫入歷史行情")
         pending = sorted({t['ticker'] for t in txns if pd.Timestamp(t['date']) > end
                           and (t.get('market') or ps.detect_market(t['ticker'])) == mkt})
         if pending:
@@ -600,7 +683,7 @@ def render_portfolio():
             st.subheader("時間加權報酬", width='content')
             if st.button("更新績效曲線", icon=":material/refresh:", key='pf_refresh_history'):
                 st.session_state.pop('_pf_history', None)
-        _render_performance(txns)
+        _render_performance(txns, holdings=holdings, changes=changes)
         return
 
     open_pos = ps.open_positions(holdings)
