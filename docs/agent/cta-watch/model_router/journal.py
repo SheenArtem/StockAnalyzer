@@ -4,15 +4,33 @@ from __future__ import annotations
 import hashlib
 import statistics
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 
 import policy
 from policy import Blocked, PROVIDERS
 from slots import now, read, write, sha
 import worker
+import watchdog
 
 FILES = {"scope.txt", "queries.json", "record.md", "start.json"}
+
+
+def update_metrics(runs, *, locked):
+    """Local diagnostics are independent of the authoritative routing and release decisions."""
+    import sys
+    try:
+        if runs.parent.parts[-2:] != (".ai", "cta-watch-us3"):
+            return
+        import metrics
+        import slots
+        from contextlib import nullcontext
+        with nullcontext() if locked else slots.exclusive():
+            result = metrics.refresh(runs, write=True)
+        if result["issues"] or result["unclassified"]:
+            print("ORCA 警示，研究統計有回執或退件原因待核，見 reviews/metrics/index.html", file=sys.stderr)
+    except Exception as exc:
+        print("ORCA 警示，研究統計未更新，依原回執續查 " + type(exc).__name__, file=sys.stderr)
 
 
 def instant(text):
@@ -175,6 +193,9 @@ def pending(batch, data, *, retry, save=False):
     for role, family in data["families"].items():
         allowed = {family, data.get("inherited", {}).get(role, family)}
         attempts = sorted((batch / role).glob("try-*"))
+        for previous in attempts[:-1]:
+            if verified(previous)["status"] == "ok":
+                raise Blocked(f"{role} 已有成功封存，後續嘗試須查明")
         if attempts and not (attempts[-1] / "seal.json").exists() and retry and save:
             last = attempts[-1]
             check = last / "exit-confirmed.json"
@@ -195,6 +216,9 @@ def pending(batch, data, *, retry, save=False):
                 continue
             if not retry:
                 raise Blocked(f"{role} 上次受阻，須先查原因再以 --retry 續辦")
+            delay = seal.get("retry_after_seconds")
+            if delay and instant(seal["end"]) + timedelta(seconds=delay) > datetime.now(timezone.utc):
+                raise Blocked(f"{role} 尚未到服務指定的重試時間")
             if seal["status"] == "timeout":
                 confirmation = folder / "exit-confirmed.json"
                 if (not confirmation.exists() or not seal.get("pid")
@@ -207,8 +231,10 @@ def pending(batch, data, *, retry, save=False):
 def execute(root, batch, data, tasks, picks, todo):
     stop = threading.Event()
     update = threading.Lock()
+    monitor = watchdog.Monitor(batch, update)
 
     def queue(provider):
+        consecutive = 0
         for role, number in todo.items():
             family = data["families"][role]
             model = picks[family]
@@ -216,24 +242,51 @@ def execute(root, batch, data, tasks, picks, todo):
                 continue
             task = tasks[role]
             folder = batch / role / f"try-{number:04}"
-            folder.mkdir(parents=True, exist_ok=False)
-            start = dict(started=now(), role=role, task=data["phase"] + "/" + role,
+            start = dict(started=now(), stats_schema=1, role=role, task=data["phase"] + "/" + role,
                          family=family, weight=task["weight"], input_sha256=sha(task["text"]),
                          web=task["web"], timeout=worker.TIMEOUT, **model)
-            write(folder / "start.json", start)
+            with update:
+                folder.mkdir(parents=True, exist_ok=False)
+                write(folder / "start.json", start)
+            progress = monitor.start(folder, start["started"])
             try:
-                info = worker.run_worker(**model, prompt=task["text"], web=task["web"], directory=folder)
+                info = worker.run_worker(**model, prompt=task["text"], web=task["web"],
+                                         directory=folder, progress=progress)
             except Exception as exc:
                 stop.set()
+                watchdog.notice(f"{monitor.label}/{role} 缺回執，保留未封存工作，請核實原程序。")
                 raise Blocked(f"{role} 未取得回執，先查程序狀態 {type(exc).__name__}") from None
+            finally:
+                monitor.finish(role)
             files = {n: digest(folder / n) for n in sorted(FILES) if (folder / n).is_file()}
             if info["status"] == "ok":
                 if set(files) != FILES or task["web"] and not info["query_count"]:
                     info.update(status="failed", error="evidence_or_search_missing")
-            if info["status"] != "ok":
+            if info["status"] == "ok" and task.get("receipt_check"):
+                import preflight
+                if not preflight.check_return(folder, task["receipt_check"]):
+                    info.update(status="failed", error="audit_tail_unverified")
+            isolated_failure = (info["status"] == "failed" and info.get("error") == "provider_error"
+                                and type(info.get("returncode")) is int and info["returncode"] >= 0
+                                and info.get("failure_kind") not in ("permission", "authentication", "quota")
+                                and not info.get("incomplete_files") and not info.get("unexpected_category")
+                                and (info.get("live_limits") or {}).get("status") != "limited"
+                                and (info.get("live_limits") or {}).get("overage_enabled") is not True)
+            if info["status"] != "ok" and not isolated_failure:
                 stop.set()
+            consecutive = consecutive + 1 if isolated_failure else 0
             info.update(end=now(), start=start, hashes=files)
-            write(folder / "seal.json", info)
+            with update:
+                write(folder / "seal.json", info)
+            if info["status"] != "ok":
+                # Write progress before another provider's potentially long turn finishes.
+                import recovery
+                with update:
+                    checkpoint = recovery.status(batch, data)
+                    write(batch / "recovery.json", checkpoint)
+                    recovery.alert(checkpoint, role)
+            if consecutive >= 2 or (isolated_failure and info.get("retry_after_seconds")):
+                break  # Do not drain a failing provider. The other queue may finish.
             if info["status"] == "limited":
                 reading = dict(info.get("live_limits") or {})
                 reading["status"] = "limited"
@@ -245,6 +298,11 @@ def execute(root, batch, data, tasks, picks, todo):
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(queue, p) for p in dict.fromkeys(picks[data["families"][k]]["provider"] for k in todo)]
+        remaining = set(futures)
+        while remaining:
+            _, remaining = wait(remaining, timeout=watchdog.POLL)
+            if remaining:
+                monitor.publish()
         for future in futures:
             future.result()
 
@@ -258,7 +316,8 @@ def report(batch, data):
             continue
         start = seal["start"]
         items[role] = {k: seal.get(k) for k in ("status", "error", "model_evidence", "observed_model",
-                                                "usage", "query_count", "live_limits")}
+                                                "usage", "query_count", "live_limits", "failure_kind",
+                                                "progress", "retry_after_seconds", "returncode", "usage_complete")}
         items[role].update({k: start[k] for k in ("provider", "model", "effort")})
         if seal["status"] == "ok":
             estimates.setdefault(start["provider"], 0)

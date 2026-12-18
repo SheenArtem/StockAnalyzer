@@ -1,5 +1,6 @@
 """Offline CTA integration tests. No ORCA, account, or worker subprocess may start."""
 import argparse
+import json
 import copy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -50,8 +51,13 @@ class Batches(unittest.TestCase):
         self.assertNotIn("private-user-history", spec["prompt"])
         self.assertNotIn(RUN, spec["prompt"])
         (out / "scope.txt").write_text(spec["prompt"], encoding="utf-8")
-        (out / "record.md").write_text("public finding", encoding="utf-8")
-        (out / "queries.json").write_text('[["test","public"]]', encoding="utf-8")
+        answer = "public finding"
+        if "CTA-END-" in spec["prompt"] and not getattr(self, "cut", False):
+            last = next(t for t in reversed(spec["prompt"].splitlines()) if t.startswith("HQ0"))
+            answer += "\n" + " ".join(last.split()[:2]) + " " + spec["prompt"].splitlines()[-1]
+        (out / "record.md").write_text(answer, encoding="utf-8")
+        term = json.dumps(dict(tool="web_search", type="search", query="public 2027"))
+        slots.write(out / "queries.json", [["2026-12-12T02:20:27+00:00", term]])
         info = dict(status="ok", query_count=1, observed_model=spec["model"],
                     usage=dict(input_tokens=23, cached_input_tokens=8, output_tokens=9))
         info.update(self.inject.get(role, {}))
@@ -203,6 +209,14 @@ class Batches(unittest.TestCase):
         self.run_batch(retry=True)
         self.sync.assert_called_once_with(self.picks["astra"])
 
+    def make_review(self):
+        from test_preflight import fixture
+        p = self.root / "GOOG-audit-001"
+        p.with_suffix(".facts.md").write_text("新的年度申報未改變判斷", encoding="utf-8")
+        (self.root.parent / "source.csv").write_text("ID\nS1\n", encoding="utf-8")
+        slots.write(p.with_suffix(".checks.json"), fixture())
+        return p
+
     def test_blind_matrix_and_independent_audit(self):
         with self.assertRaises(policy.Blocked):
             self.run_batch("matrix")
@@ -220,7 +234,10 @@ class Batches(unittest.TestCase):
         self.assertTrue(self.run_batch("matrix")["stored"])
         with self.assertRaises(policy.Blocked):
             self.run_batch("audit", revision=1)
-        (self.root / "GOOG-audit-001.public.md").write_text("public data", encoding="utf-8")
+        self.make_review()
+        draft = self.run_batch("prepare", revision=1)
+        self.assertEqual(draft["preflight"]["counts"], dict.fromkeys("ABCDEFGH", 1))
+        self.assertEqual(len(self.calls), 8)
         audit = self.run_batch("audit", revision=1)
         self.assertEqual(audit["families"], {"G": "fable"})
         self.assertEqual(len(self.calls), 9)
