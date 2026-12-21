@@ -67,12 +67,14 @@ class _AGYReceipt(worker._Receipt):
             self.error = "missing_init"
         self.observe(item.get("model"), event)
         if event == "step_update":
+            self.started_work = True
             if item.get("step_type") != "tool" and not item.get("tool_name") and not item.get("tool_info"):
                 return
             info = item.get("tool_info") or {}
             if (item.get("tool_name") != "search_web" or info.get("name", "search_web") != "search_web"
                     or not self.web):
                 self.error = "unexpected_tool"
+                self.unexpected_category = "non_search" if self.web else "web_disabled"
                 return
             index = item.get("step_index")
             if item.get("state") != "DONE" or index in self.search_steps:
@@ -95,7 +97,7 @@ class _AGYReceipt(worker._Receipt):
         if item.get("status") != "SUCCESS" or item.get("error"):
             diag = str(item.get("error") or "") + " " + str(item.get("status") or "")
             self.limited |= bool(worker._LIMIT.search(diag) or _AGY_LIMIT.search(diag))
-            self.error = "provider_error"
+            self.provider_failure(item)
         elif item.get("denied_actions"):
             self.error = "denied_actions"
         elif self.web and not self.queries:
@@ -113,7 +115,7 @@ class _AGYReceipt(worker._Receipt):
         return result
 
 
-def run_gy(*, model: str, effort: str, scope: str, web: bool, directory: Path) -> dict:
+def run_gy(*, model: str, effort: str, scope: str, web: bool, directory: Path, progress=None) -> dict:
     """Supply exactly one public prompt on stdin, without project or private material."""
     receipt = _AGYReceipt(model, web)
     if (web is not True or not isinstance(scope, str) or not scope.strip()
@@ -137,8 +139,7 @@ def run_gy(*, model: str, effort: str, scope: str, web: bool, directory: Path) -
             "--settings", json.dumps(_SETTINGS, separators=(",", ":")),
             "--print-timeout", "0s", "--log-file", os.devnull,
         ]
-        scope = scope + "\n" + _ONLY_SEARCH
-        stdin = json.dumps({"event": "user", "message": {"content": scope}}, ensure_ascii=False) + "\n"
+        stdin = worker.wire_text("agy", scope)
         parent = os.environ.get("PUBLIC") if os.name == "nt" else None
         with tempfile.TemporaryDirectory(dir=parent, prefix="cta-blind-", ignore_cleanup_errors=True) as cwd:
             if any((p / ".git").exists() for p in Path(cwd).resolve().parents):
@@ -148,7 +149,7 @@ def run_gy(*, model: str, effort: str, scope: str, web: bool, directory: Path) -
                 args, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            info, queries, answer = worker._exchange(process, stdin, receipt)
+            info, queries, answer = worker._exchange(process, stdin, receipt, progress)
         worker._save(directory / "queries.json", json.dumps(queries, ensure_ascii=False, indent=2))
         if answer:
             worker._save(directory / "record.md", answer)

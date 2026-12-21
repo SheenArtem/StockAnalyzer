@@ -7,9 +7,10 @@ import tempfile
 SOURCE = Path(__file__).resolve().parent
 ROOT = SOURCE.parents[2]
 WATCH = Path(".ai/cta-watch-us3")
-GUIDES = ("README.md", "RESTORE.md", "reporting.md", "model_router/README.md")
+GUIDES = ("README.md", "RESTORE.md", "reporting.md", "model_router/README.md", "model_router/preflight.md")
 BLANKS = ("calendar.csv", "tw2374.csv", "events.csv", "valuation.csv", "latest.md")
-MODULES = ("agy_worker", "journal", "pair", "policy", "quota", "route", "slots", "worker")
+MODULES = ("agy_worker", "journal", "pair", "policy", "quota", "route", "slots", "worker",
+           "delivery", "evidence", "preflight", "recovery", "metrics", "metrics_view", "watchdog")
 
 
 def files():

@@ -29,7 +29,7 @@ class Restore(unittest.TestCase):
                                for key, cron in slots.TRIGGERS.items()})
 
     def test_preview_create_and_no_overwrite(self):
-        self.assertEqual(bootstrap.prepare(self.root), 17)
+        self.assertEqual(bootstrap.prepare(self.root), 25)
         self.assertFalse(self.dest.parent.exists())
         bootstrap.prepare(self.root, True)
         for p, name in bootstrap.files():

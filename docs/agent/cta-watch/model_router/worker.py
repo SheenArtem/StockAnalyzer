@@ -146,6 +146,9 @@ class _Receipt:
         self.complete = self.limited = self.invalid_model = False
         self.usage = _usage(provider, {})
         self.live_limits = None
+        self.failure_kind = None
+        self.retry_after = None
+        self.started_work = False
 
     def observe(self, model, source):
         if not model:
@@ -170,13 +173,43 @@ class _Receipt:
             return
         self.queries.append([datetime.now(timezone.utc).isoformat(), text])
 
+    def provider_failure(self, data):
+        """Only classify a provider error envelope. Never store provider text or headers."""
+        error = data.get("error")
+        fields = error if isinstance(error, dict) else {}
+        status = fields.get("status_code", data.get("status_code", fields.get("code")))
+        code = str(status)
+        label = {"502": "gateway", "503": "unavailable", "504": "gateway_timeout",
+                 "401": "authentication", "403": "permission", "429": "quota",
+                 "ECONNRESET": "connection_reset", "ECONNREFUSED": "connection_refused"}.get(code)
+        if not label:
+            msg = fields.get("message", error if isinstance(error, str) else "")
+            # Some Codex versions emit only a message prefixed by the HTTP status.
+            m = re.match(r"^(?:unexpected status|HTTP(?:/\d(?:\.\d)?)?)\s+(502|503|504|429)\b",
+                         str(msg), re.I)
+            label = ({"502": "gateway", "503": "unavailable", "504": "gateway_timeout",
+                      "429": "quota"}[m[1]] if m else "unknown")
+        self.limited |= label == "quota" or bool(_LIMIT.search(str(data)))
+        delay = fields.get("retry_after", data.get("retry_after"))
+        if delay is not None:
+            if re.fullmatch(r"[0-9]{1,7}", str(delay)):
+                self.retry_after = max(self.retry_after or 0, int(delay))
+            else:
+                label = "unknown"
+        if self.failure_kind and label != self.failure_kind:
+            label = "unknown"
+        self.failure_kind = label
+        self.error = self.error or "provider_error"
+
     def event(self, data):
         kind = data.get("type")
+        if kind in ("item.started", "item.completed", "assistant"):
+            self.started_work = True
         self.observe(data.get("model"), "init" if data.get("subtype") == "init" else "event")
         if kind in {"error", "turn.failed"} or data.get("is_error"):
             self.limited |= bool(_LIMIT.search(str(data)))
             if kind != "error" or self.provider == "claude":
-                self.error = "provider_error"
+                self.provider_failure(data)
         if self.provider == "codex":
             item = data.get("item") or {}
             category = item.get("type")
@@ -240,7 +273,7 @@ class _Receipt:
             self.observe(msg.get("model"), "message")
             if data.get("error"):
                 self.limited |= bool(_LIMIT.search(str(data)))
-                self.error = "provider_error"
+                self.provider_failure(data)
             for block in msg.get("content") or []:
                 if block.get("type") in {"tool_use", "server_tool_use"}:
                     self.search(block.get("name"), block.get("input") or {})
@@ -253,7 +286,7 @@ class _Receipt:
                 self.answer = data.get("result", "")
             else:
                 self.limited |= bool(_LIMIT.search(str(data)))
-                self.error = "provider_error"
+                self.provider_failure(data)
 
     def result(self, *, code=None, pid=None, failure=None):
         mismatch = self.invalid_model or (
@@ -284,6 +317,10 @@ class _Receipt:
         sources = sorted({s for values in self.models.values() for s in values})
         return {
             "status": status, "error": error, "pid": pid, "returncode": code,
+            "failure_kind": self.failure_kind if error == "provider_error" else None,
+            "retry_after_seconds": self.retry_after,
+            "progress": ("response" if self.answer or self.complete else "public_search" if self.queries
+                         else "started" if self.started_work or self.wrap or self.nested else "no_work_observed"),
             "observed_model": next(iter(self.models)) if len(self.models) == 1 else None,
             "observed_models": sorted(self.models),
             "model_evidence": "+".join(sources) or ("cli_argument_only" if pid else "none"),
@@ -296,10 +333,12 @@ class _Receipt:
         }
 
 
-def _exchange(process, scope, receipt):
+def _exchange(process, scope, receipt, progress=None):
     """Drain both pipes concurrently and timestamp queries on receipt, never kill on timeout."""
     lock = threading.Lock()
     deadline = time.monotonic() + TIMEOUT
+    if progress:
+        progress(process.pid, 0)
 
     def send():
         try:
@@ -321,6 +360,8 @@ def _exchange(process, scope, receipt):
                         else:
                             try:
                                 receipt.event(json.loads(line))
+                                if progress:
+                                    progress(process.pid, len(receipt.queries))
                             except (TypeError, ValueError, AttributeError, KeyError, RecursionError):
                                 receipt.error = "invalid_stream"
         except OSError:
@@ -348,7 +389,32 @@ def _exchange(process, scope, receipt):
         return info, list(receipt.queries), receipt.answer if info["status"] == "ok" else ""
 
 
-def run_worker(*, provider: str, model: str, effort: str, prompt: str, web: bool, directory: Path) -> dict:
+def prompt_scope(provider, prompt, web):
+    """Shared by preflight and dispatch. Include provider instructions in the budget."""
+    scope = _RULES + ("僅可免費公開網查，禁存取內網。\n" if web else "禁止上網及呼叫任何工具。\n")
+    if provider == "agy":
+        if __package__:
+            from .agy_worker import _ONLY_SEARCH
+        else:
+            from agy_worker import _ONLY_SEARCH
+        return scope + _ONLY_SEARCH + prompt + "\n" + _ONLY_SEARCH
+    scope += prompt
+    scope += ("\nUTC 實查時刻由外層逐次自動留存，不另查時鐘。採精確查詞和多來源，"
+              "避免同義重搜與重抄資料。首要原件優先，未取得就列缺件及替代查法。"
+              "交回精簡查核表，保留每項定位、時間、查詞、差異與缺口，不寫長篇導言。")
+    if provider == "codex":
+        scope += ("\n每次工具呼叫都須包含內建 web_search 公開查詢、開頁或頁內尋找，勿執行獨立計算。禁止使用其他工具，"
+                  "含規劃、命令、程式、本機或委派工具。完成取證即交回條列結論，缺件保留。")
+    return scope
+
+
+def wire_text(provider, scope):
+    if provider == "agy":
+        return json.dumps({"event": "user", "message": {"content": scope}}, ensure_ascii=False) + "\n"
+    return scope
+
+
+def run_worker(*, provider: str, model: str, effort: str, prompt: str, web: bool, directory: Path, progress=None) -> dict:
     """Execute exactly once, with no retry, downgrade, account switch or publication."""
     receipt = _Receipt(provider, model, web)
     if (not all(isinstance(x, str) for x in (provider, model, effort, prompt))
@@ -358,7 +424,7 @@ def run_worker(*, provider: str, model: str, effort: str, prompt: str, web: bool
         return receipt.result(failure="invalid_scope")
     if provider == "claude" and effort == "ultra":
         return receipt.result(failure="effort_unverified")
-    scope = _RULES + ("僅可免費公開網查，禁存取內網。\n" if web else "禁止上網及呼叫任何工具。\n") + prompt
+    scope = prompt_scope(provider, prompt, web)
     info = None
     try:
         if any(p.name != "start.json" for p in directory.iterdir()):
@@ -368,13 +434,7 @@ def run_worker(*, provider: str, model: str, effort: str, prompt: str, web: bool
                 from .agy_worker import run_gy
             else:
                 from agy_worker import run_gy
-            return run_gy(model=model, effort=effort, scope=scope, web=web, directory=directory)
-        scope += ("\nUTC 實查時刻由外層逐次自動留存，不另查時鐘。採精確查詞和多來源，"
-                  "避免同義重搜與重抄資料。首要原件優先，未取得就列缺件及替代查法。"
-                  "交回精簡查核表，保留每項定位、時間、查詞、差異與缺口，不寫長篇導言。")
-        if provider == "codex":
-            scope += ("\n每次工具呼叫都須包含內建 web_search 公開查詢、開頁或頁內尋找，勿執行獨立計算。禁止使用其他工具，"
-                      "含規劃、命令、程式、本機或委派工具。完成取證即交回條列結論，缺件保留。")
+            return run_gy(model=model, effort=effort, scope=scope, web=web, directory=directory, progress=progress)
         args = _command(provider, model, effort, web)
         if not args:
             return receipt.result(failure="cli_unavailable")
@@ -393,7 +453,7 @@ def run_worker(*, provider: str, model: str, effort: str, prompt: str, web: bool
                 args, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            info, queries, answer = _exchange(process, scope, receipt)
+            info, queries, answer = _exchange(process, scope, receipt, progress)
         _save(directory / "queries.json", json.dumps(queries, ensure_ascii=False, indent=2))
         if answer:
             _save(directory / "record.md", answer)

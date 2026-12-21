@@ -10,6 +10,8 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import journal
+import recovery
+import preflight
 import policy
 import pair
 from policy import Blocked
@@ -101,7 +103,7 @@ def scope(args):
         raise Blocked("正式研究需指定單一標的與前次截點")
     else:
         since = journal.instant(args.since)
-    if (args.phase == "audit") != bool(args.revision) or (args.revision and not 1 <= args.revision <= 999):
+    if (args.phase in ("audit", "prepare")) != bool(args.revision) or (args.revision and not 1 <= args.revision <= 999):
         raise Blocked("僅後續稽核須指定 --revision 1 至 999")
     if since >= cutoff:
         raise Blocked("研究起點無效")
@@ -157,16 +159,37 @@ def launch(args):
     if args.phase == "matrix":
         return frozen(root, args.ticker, since, cutoff, save=execute)
     name = "daily" if args.phase == "daily" else args.ticker + "-" + args.phase
-    public = None
-    if args.phase == "audit":
+    public = review = None
+    if args.phase in ("audit", "prepare"):
         frozen(root, args.ticker, since, cutoff, save=False, audit=True)
-        name += f"-{args.revision:03}"
-        path = root / (name + ".public.md")
-        if not path.is_file() or path.is_symlink() or path.stat().st_size > 500000:
-            raise Blocked("缺已核可的 G 公開查證摘錄或超出範圍")
-        public = path.read_text(encoding="utf-8-sig").strip()
+        name = f"{args.ticker}-audit-{args.revision:03}"
+        batch = root / name
+        later = recovery.later_revision(batch)
+        if later:
+            raise Blocked(f"同案已有較新修訂 {later}，先核進度，不重送舊版")
+        if (batch / "plan.json").is_file() and not (root / (name + ".preflight.json")).exists():
+            # Never rewrite a historical plan or reuse its success for a different prompt.
+            path = batch.with_suffix(".public.md")
+            if args.phase == "prepare" or not path.is_file() or path.is_symlink() or path.stat().st_size > 500000:
+                raise Blocked("既有批次須保持原範圍，補件另開修訂")
+            public = path.read_text(encoding="utf-8-sig").strip()
+            if not journal.latest(batch, "G")[1] or journal.latest(batch, "G")[1]["status"] != "ok":
+                raise Blocked("舊版未完成且無預檢回執，請沿用場次原件另開修訂，勿重派首輪")
+        else:
+            public, review = preflight.packet(batch, root / (args.ticker + "-blind"), cutoff,
+                                              prepare=args.phase == "prepare", save=execute)
     batch = root / name
-    work = tasks(args.phase, args.ticker, since, cutoff, slot=slot, public=public)
+    phase = "audit" if args.phase == "prepare" else args.phase
+    work = tasks(phase, args.ticker, since, cutoff, slot=slot, public=public)
+    if review:
+        work["G"]["receipt_check"] = review
+        sizes = {p: preflight.size(work["G"]["text"], p) for p in ("agy", "claude")}
+        if args.phase == "prepare":
+            return dict(batch=name, prepared=execute, preflight=review, providers=sizes,
+                        next="核對全文、估值、來源、查詞及隱私。長度提醒時先精簡，不能刪除必要原件。")
+        if any(v["warning"] for v in sizes.values()) and execute:
+            if getattr(args, "reviewed_sha256", None) != review["public_sha256"]:
+                raise Blocked("輸入超過本機長度提醒。先精簡或核實不可縮後以 --reviewed-sha256 指定預檢雜湊")
     readings = reading()
     week = pair.select(batch, readings["claude"], save=execute)
     if week:
@@ -181,13 +204,20 @@ def launch(args):
         raise Blocked("ORCA 已儲存較新型號，停止降版")
     journal.limits(slots.HERE, readings, save=execute)
     data = journal.plan(batch, args.phase, work, picks, readings, RUNS, save=execute, fable_week=week)
-    todo = journal.pending(batch, data, retry=args.retry, save=execute)
+    resume = execute and not args.retry and recovery.interrupted_retry(batch, data)
+    todo = journal.pending(batch, data, retry=args.retry or resume, save=execute and not resume)
     if data["balance"]["basis"] == "estimated":
         notes.append("缺共同有效額度視窗，依工作量估算。不可宣稱已平均實際用量。")
     result = dict(run=args.run, batch=name, notes=notes, models=picks, startup=current,
                   balance=data["balance"], codex_planned=data["codex_planned"],
                   families=data["families"], before=readings, execute=execute,
                   remaining_before=list(todo))
+    if review:
+        result["input_sizes"] = sizes
+        result["preflight"] = review
+    if args.phase == "daily":
+        result["other_open_batches"] = [r for r in recovery.inventory(RUNS)
+                                        if (r["run"], r["batch"]) != (args.run, name)]
     if not execute:
         return result
     slots.remember(picks)
@@ -197,9 +227,28 @@ def launch(args):
         if old.is_file() and not (batch / "summary-before-pair.json").exists() and (batch / "plan-astra-agy.json").exists():
             write(batch / "summary-before-pair.json", read(old))
     if todo:
-        journal.execute(slots.HERE, batch, data, work, picks, todo)
+        def refresh_limits():
+            current = quota.snapshot()
+            return {"codex": current["codex"], "agy": pair.usage()} if week else current
+
+        try:
+            if not resume:
+                journal.execute(slots.HERE, batch, data, work, picks, todo)
+            if not args.retry:
+                # Recover only the lost first-turn decision. Never replay the whole batch.
+                first = dict.fromkeys(todo, 1) if resume else todo
+                result["automatic_retry"] = recovery.continue_once(
+                    slots.HERE, batch, data, work, picks, first, refresh_limits)
+                if resume and not result["automatic_retry"]:
+                    raise Blocked("安全接續條件未齊，保留原回執，請先查額度及執行紀錄")
+        finally:
+            checkpoint = recovery.status(batch, data)
+            write(batch / "recovery.json", checkpoint)
+            result["recovery"] = checkpoint
     outcome = journal.report(batch, data)
     result.update(outcome)
+    if args.phase == "audit" and review and todo and not outcome["pending"]:
+        result["review_notice"] = recovery.review_notice(batch)
     after = quota.snapshot() if todo else readings
     if todo and week:
         after = {"codex": after["codex"], "agy": pair.usage()}
@@ -235,22 +284,36 @@ def launch(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=["daily", "blind", "matrix", "audit"])
+    parser.add_argument("phase", choices=["daily", "blind", "matrix", "prepare", "audit"])
     parser.add_argument("--run", required=True)
     parser.add_argument("--ticker", choices=ISSUERS)
     parser.add_argument("--since", help="ISO 8601 with offset")
     parser.add_argument("--revision", type=int)
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--retry", action="store_true")
+    parser.add_argument("--reviewed-sha256", help="Reviewed oversized public extract digest, audit only")
     args = parser.parse_args(argv)
     try:
         slots.restore()
         with slots.exclusive() if args.execute else nullcontext():
-            result = launch(args)
+            if args.execute and args.phase == "daily" and RUNS.is_dir():
+                try:
+                    recovery.announce(recovery.overview(RUNS))
+                except Exception as exc:
+                    print(f"ORCA 警示，舊案盤點待核 {type(exc).__name__}，請核對原件。", file=sys.stderr)
+            try:
+                result = launch(args)
+            finally:
+                if args.execute:
+                    journal.update_metrics(RUNS, locked=True)
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 2 if result.get("pending") else 0
+        if result.get("pending"):
+            print("ORCA 警示，尚有未完成組。先查原回執、重置與 recovery.json，再按原場次接續。", file=sys.stderr)
+            return 2
+        return 0
     except Blocked as exc:
-        print(f"ORCA 警示，派工待續。{exc}", file=sys.stderr)
+        print(f"ORCA 警示，派工待續。{exc}。下場核對 {recovery.next_check(datetime.now(timezone.utc))}",
+              file=sys.stderr)
     except Exception as exc:
         print(f"ORCA 警示，{type(exc).__name__}。查指引、原批次與讀回狀態，保留未決。", file=sys.stderr)
     return 2

@@ -27,6 +27,8 @@
 
 ## 每場啟動
 
+先用 `python -B .ai/cta-watch-us3/model_router/recovery.py --overview` 只讀盤點派工、停派回執、補件與交付。先看距末筆回執多久、可核對的最早重試時間與下場台北時間，再核原程序、最新追蹤、退件原文、已交付版本和待同步項。若有現成封存，從未完成處接續，不重查已過組。新一場 daily 也附其他未完批次。執行中保持讀取派工輸出，遇 ORCA 警示立即在本場回報影響、等待、可續處及下查時間。流程見[監測與續辦](preflight.md#何時可接續)。
+
 先讀 AGENTS.md、交接、[追蹤清單](../README.md)、[逐檔觸發及交付](../reporting.md)、專案所列指引和最新紀錄。先處理漏同步與待核，查 runs/ 原批次計畫、進度及已交付版本。每場僅建一個 UTC 代號。漏跑與未完成批次按原代號接續。每次取得新證據都立即逐檔判斷，重大觸發先在 ORCA 示警。
 
 從 StockAnalyzer 根目錄執行。PowerShell 的 $slot 依本場 ORCA 指示取 ET0945 或 ET1845。下列 $run 在新場次只定一次，與 runs/ 紀錄共用。新建時用實際 UTC，接續時直接填原值。所有 --since 都須含時區。
@@ -59,14 +61,24 @@ python -B $router daily --run $run --execute
 
 ## 正式新版
 
-確認觸發並示警後，另用下列步驟。$ticker 只取單一受影響代號，$since 用該檔前次截點，$run 的 UTC 戳記為研究截點。若重大新事實落在原截點後，按實際新截點另編同場研究代號，保留對照，禁止回填。依序逐步驗收，不可將下列命令串在一起直接跑完。
+確認重大觸發或符合[量能臨界時提前研究](../reporting.md#量能臨界時提前研究)並在 ORCA 示警後，依下列步驟辦理。同一事件沿用既有隔離進度，提前研究不代表交易訊號成立。$ticker 只取單一受影響代號，$since 用該檔前次截點，$run 的 UTC 戳記為研究截點。若重大新事實落在原截點後，按實際新截點另編同場研究代號，保留對照，禁止回填。依序逐步驗收，不可將下列命令串在一起直接跑完。
 
 1. 用 `python -B $router blind --run $run --ticker $ticker --since $since --execute`。全新八組只給標的、期間、各自職責及中立驗收條件。不可傳追蹤紀錄、舊案、方向或其他組材料。先檢查八份獨立封存、實際查詞、時間與原件，缺件不得開放歷史。
 2. 統籌依 cta-blind-review.md 對齊編號及來源，完成 routing/<代號>-blind/ 的 matrix.md 和 events.md。執行 `python -B $router matrix --run $run --ticker $ticker --since $since --execute`。僅本機驗證首輪雜湊並封存兩份文件。確認 matrix-seal.json 後才可對照前案。
-3. 旗艦逐項核實輔助組證據。依 cta-research.md、cta-completion.md、cta-counterevidence.md 實作交叉反證、兩輪不同路徑有效補查與重算。按 cta-blind-review.md 在 routing/<代號>-audit-001.public.md 只整理允許交給 G 的公開證據、G 原獨立清單、查詞與未命中、來源對照、補查前後及停止條件，去除私人資訊。不得傳遞私人檔案、帳戶、部位、草稿、查核簿或證據包。
-4. 用 `python -B $router audit --run $run --ticker $ticker --since $since --revision 1 --execute` 另啟獨立 G。退回補查後另存 002 等摘錄並遞增 revision。G 不得自審。缺原件、無法回查、隔離或驗收不足均依原規範留待查。程式成功只代表取得回執。正式交付、索引、D5 讀回與 SA-report 同步均由統籌另依 reporting.md 辦理。
+3. 旗艦核實原件、完成交叉反證與最後兩輪異法查證。依[預檢與續辦](preflight.md)把允許交給獨立 G 的公開資料存入 `routing/<代號>-audit-001.facts.md`，另作同名 `.checks.json` 供本機核對。不得加入私人檔案、帳戶、持倉、草稿或查核簿。原始首輪查詞由本機從封存附加，勿再抄一次。
+4. 執行 `python -B $router prepare --run $run --ticker $ticker --since $since --revision 1 --execute`。只做本機檢查，生成待核的 `.public.md` 及 `.preflight.json`。檢視完整公開稿，尤其是來源、查詢、時區、口徑和隱私。錯誤先補齊，不帶著缺件送審。
+5. 確認後以 `python -B $router audit --run $run --ticker $ticker --since $since --revision 1 --execute` 另啟獨立 G。正式送審前會再驗證輸入。已生成稿若需變更，保留舊稿，補件後另以 002 等修訂接續。G 不得自審。回執須有尾碼和末筆，仍須逐項讀回異議與停止判斷，嚴禁以執行成功代簽。依 reporting.md 完成 D1 至 D5 及同步。
+
+## 本機研究統計
+
+- 兩場的 `route.py --execute` 在同一把鎖內於各階段結束或受阻時重整統計。核對本機場次內的 `delivery.py --d5`、遠端及公開回執時也會更新。預覽不寫入。若統計受阻，在 ORCA 示警，維持原派工與交付結果，下一次從原檔補算。僅需重算統計時用 `python -B .ai/cta-watch-us3/model_router/metrics.py --refresh`，不加參數只讀。
+- 本機 `.ai/cta-watch-us3/reviews/metrics/index.html` 可切換正式研究和日常派工。另附 `cases.csv`、`attempts.csv` 和 `summary.json`。按場次、標的、修訂、角色、嘗試去重，只有現行 routing 目錄內雜湊相符的封存列入次數。舊格式，以及未產生派工回執的啟動錯誤，不納入執行次數。僅統計派工程序的工作量，未知用量單列。盲查中保持隔離，統計不得送入子工作、證據包、公開頁或版本庫。
+- 耗時按台北時間顯示到秒。從首次啟動計到可核實的最後里程碑。重試等待只計同一批次同組失敗至下一次嘗試的重疊合併區間，再扣除同案執行時間。未重試的開放區間仍待核。不要把等候全部推定為服務中斷、額度限制或可節省時間。
+- 新送審稿要求獨立 G 在完整裁決外附一行統計碼。執行失敗、明確退件、原因待核分記。只憑 G 回傳成功或統計碼不能放行。核實裁決後在個案目錄保留 `approved.json` 的 batch、attempt、record.md 的 SHA-256（sha）、grade、decision 等原有欄位。A 或 B 簽核須與該次有效回執相符。未分類退件讀回原裁決後，可以在本機 `reviews/metrics/review-labels.json` 用 record.md 的 SHA-256 對應原因代碼陣列，限 source、truncated、version、timing、valuation、counter、data、other，僅供回查。不得覆寫舊稿或以統計補簽驗收。
 
 ## 接續及升版
+
+- 2026/12/18 使用者同意改善接續。僅明確暫時錯誤、程序已退出、無已知查詢與用量且再核額度通過時，同批在互斥鎖內最多自動重試一次。首次失敗已封存、尚未作重試決定即中斷時，經核實仍須接續，再以同場原命令重入，重新核對全部條件。其他依下列規則。查看 `recovery.json` 與 `automatic-retry.json`，逐次計入回執和耗用。詳見[何時可接續](preflight.md)。
 
 - 成功且雜湊一致的組別跳過。不完整、限額、錯型號、無查詢或異常均保留。檢查 holds.json，確認重置或更新的有效讀值後，以原命令加 --retry 只補未完。未知重置不能用過期百分比解鎖。直接 CLI 等候 7200 秒，逾時不殺程序。核實原程序已結束才可於該次 try 目錄另寫 exit-confirmed.json，內容為 `{"pid":實際整數,"exited":true}`。若中斷無封存，核清執行狀態後改用 `{"start_sha256":"該次 start.json 的 SHA256 小寫","exited":true}`。保留舊目錄，未確認勿重送。
 - 每批核本機 ORCA 兩家模型清單與支援強度，僅在同一系列按數值升版。排除測試版與持續模式，無法確認的系列或新強度待核。缺清單、低於已驗版本或強度不足即阻擋。versions.json 紀錄已選版本。新子工作可當場用新版。新版 Astra 至少有一份成功工作且模型無衝突後，僅更新這兩場的後續啟動型號與強度，再讀回。正在執行的統籌保持原型號。若舊型號在下次啟動前先退役，仍有無法啟動的風險。
