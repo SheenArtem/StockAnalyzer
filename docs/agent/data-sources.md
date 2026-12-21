@@ -10,7 +10,7 @@ All features MUST follow the same priority to avoid data drift。實作細節（
 | Institutional buy/sell | TWSE/TPEX official | FinMind | 統一在 ChipAnalyzer 層 |
 | OHLCV daily（個股讀取）| Disk cache | FinMind → yfinance | `load_and_resample()` |
 | 美股投資組合預設日線報價 | 本機日線快取 | 既有日線補價流程 | 一般美股以紐約時間判斷最近可能收盤的日期。快取最後日期吻合且最近兩筆價量齊備時可直接使用。盤中、結算中及資料不足時沿用原行情流程。畫面顯示實際行情日期。 |
-| 投資組合績效（台、美分市場） | 持股的歷史日收盤 | 無法估值時提示股票與日期，暫停該市場績效 | 同市場指數可補充已觀測交易日及比較基準。兩筆收盤之間且投組當日無交易時可沿用前收，畫面標明估算日數。 |
+| 投資組合績效（台、美分市場） | 持股的歷史日收盤 | [最新估值日可用同日即時報價暫估](#投資組合最新估值日缺價處理)。仍無法估值時提示股票與日期，暫停該市場績效 | 同市場指數可補充已觀測交易日及比較基準。兩筆收盤之間且投組當日無交易時可沿用前收，畫面標明估算日數。 |
 | OHLCV daily（TW 全市場日更寫入）| **最後一日：TWSE MI_INDEX + TPEX dailyQuotes 官方 EOD cross-section**；重疊歷史視窗：yfinance 批次 | 官方 lookback 7 天內找不到完整交易日 → 只用 yfinance | `tools/refresh_universe_prices.py`（2026-08-02 起）。被限流／不完整的 yfinance 批次**不得決定 production 的市場日期**；官方 payload 日期也是本輪寫入上限，Yahoo 晚於它的預載／錯標列一律剔除；寫入前過 80% 有量覆蓋率健康度檢查並剔除不健康日期 |
 | OHLCV intraday (today bar) | mis.twse 即時 JSON | FinMind/yfinance daily | TW only 9:00-13:30；單檔/banner 用，**禁批次掃**（5sec/3req 上限）|
 | 美股個股即時報價 | Yahoo **v8** chart `range=1d&interval=1m&includePrePost=true` | 抓不到 → `get_current_prices` 補 EOD | `portfolio_pricing.py`。⚠️ **不要再試 v7 `/quote`**，本機實測 401（需 Cloudflare Worker IP）。常規盤取 `meta.regularMarketPrice`（lag 0~4 秒）；盤前/盤後取 1 分 K 最後一根非空收盤；前收取 `meta.previousClose`（**range 必須 1d**，5d 時 `chartPreviousClose` 會變成視窗基準日）|
@@ -31,6 +31,16 @@ All features MUST follow the same priority to avoid data drift。實作細節（
 | 公司行為（還原係數用）| 除權息／現金增資：FinMind `taiwan_stock_dividend_result`（逐檔）<br>減資：**TWSE `TWTAUU` + TPEX `bulletin/revivt` 官方**（全市場各 1 次呼叫）<br>面額變更：FinMind `taiwan_stock_split_price`（全市場 1 次呼叫）| 除權息 `reference_price` 壞掉時用 `stock_and_cache_dividend` 反推 | `tools/build_corporate_actions.py`。⚠️ **減資不可以用 FinMind `taiwan_stock_capital_reduction_reference_price`**（價格對、**日期會壞**）。細節見下方專節 |
 | TV-show YT mentions | yt-dlp auto-sub + Claude Sonnet | — | → `data/sector_tags_dynamic.parquet` |
 | Brokerage YT mentions | yt-dlp manual-sub + codex + Sonnet fallback | — | 獨立 pipeline，**不接 AI 報告**（合規）|
+
+## 投資組合最新估值日缺價處理
+
+績效優先採用歷史日線。若持股只缺最新估值日的收盤價，可用同一交易日的正常盤即時報價暫估。先複用持倉概覽的報價，僅補查仍缺的代號。同市場指數比全部持股多出最近一個交易日時，也可依此規則補估當日持倉。
+
+- 依交易所當地時間核對代號、日期、時段與價格。只接受有效正數。盤中成交距查詢時點最多五分鐘。收盤後只採正常盤收盤那一分鐘的報價。
+- 美股用 Yahoo 即時回應的 `regularMarketPrice` 和 `regularMarketTime`。核對美元、美東時區與股票或 ETF 類別。盤前、盤後和夜盤成交不得代替正常盤收盤。美東 21 時起的夜盤屬下一交易日，見 [Nasdaq 交易日規則](https://www.nasdaqtrader.com/TraderNews.aspx?id=ETA2026-46) 與 [NYSE Arca 時段表](https://www.nyse.com/trade/equities/extended-hours-trading)。
+- 台股盤中用既有的 `mis.twse` 批次報價，限成交價 `z` 或上次成交價 `pz`。排除委買賣中點與昨收。
+- 暫估只供本次績效計算。畫面標明日期、代號及來源，保留歷史價格檔、交易紀錄和原有的分割驗證。更新績效時先重查日線，正式收盤價恢復後優先使用。
+- 不以最新報價回填過去日期。需要的報價未齊時，保留原有缺價提示或已可完整估值的期間，禁止只算有價格的部分持倉。
 
 ## Data Source Discovery SOP
 
