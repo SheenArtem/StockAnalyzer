@@ -73,7 +73,7 @@ def bundle(archive, source):
 def publication(d5, pushed=None, public=None):
     """Verify matching readback receipts. A missing public proof never warrants re-pushing."""
     require(d5.get("ok") is True and d5["row"]["report_id"] == d5["rid"]
-            and d5["row"]["ticker"] in ("GOOG", "AVGO", "CRDO", "2374")
+            and isinstance(d5["row"].get("ticker"), str) and d5["row"]["ticker"].strip()
             and re.fullmatch(r"[a-zA-Z0-9_-]+", d5["rid"]), "缺有效本機 D5")
     if not pushed:
         return "本機已驗收，先查遠端"

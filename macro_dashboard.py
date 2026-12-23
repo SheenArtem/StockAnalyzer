@@ -32,6 +32,7 @@ import pandas as pd
 import streamlit as st
 
 from macro_field_glossary import FIELD_GLOSSARY
+from report_library import notify_report_saved
 from workspace_ui import MACRO_DRAFT_FIELDS, retain_fields, section_nav
 
 logger = logging.getLogger(__name__)
@@ -75,6 +76,8 @@ def _macro_report_worker(job, reports_dir, user_focus=None):
             else:
                 job['result'] = html_or_err
                 job['status'] = 'error'
+        if ok:
+            notify_report_saved('macro', out, html_or_err)
     except Exception as _e:
         import traceback
         logger.error("[macro report worker] uncaught: %s", _e, exc_info=True)
@@ -1096,6 +1099,8 @@ def _render_ai_report_section():
     """
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
+    st.caption("正式總經報告存檔後會自動同步到公開的 [SA REPORT](https://sheenartem.github.io/sa-reports/)。請勿貼入私人資料。")
+
     # === 自動產生報告 job 狀態處理 (2026-06-16，對應個股全自動按鈕) ===
     _job = st.session_state.get('macro_report_job')
     if _job and _job.get('status') == 'done':
@@ -1213,6 +1218,7 @@ def _render_ai_report_section():
             out = REPORTS_DIR / f"{ts}.html"
             out.write_text(paste, encoding='utf-8')
             (REPORTS_DIR / "latest.html").write_text(paste, encoding='utf-8')
+            notify_report_saved('macro', out, paste)
             st.success(f"已存成 {out.name} 並更新 latest.html。可在下方歷史報告查看。")
 
     # 歷史報告（含剛貼回存檔的，與本地 LLM legacy 報告）

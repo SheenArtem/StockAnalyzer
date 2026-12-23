@@ -42,6 +42,7 @@ sys.path.insert(0, str(REPO))
 
 from claude_cli import WEB_EFFORT, WEB_MODEL, run_claude  # noqa: E402
 from macro_field_glossary import label, label_with_code  # noqa: E402
+from report_library import notify_report_saved  # noqa: E402
 
 DATA = REPO / "data"
 OUT_DIR = DATA / "macro_reports"
@@ -1222,6 +1223,14 @@ def run(use_opus: bool = True, use_second: bool = True, council: bool = True) ->
         'second_chars': len(second_out) if second_ok else 0,
     }
     (OUT_DIR / f"{rid}.meta.json").write_text(json.dumps(meta, indent=2), encoding='utf-8')
+
+    # A successful fallback can still embed a failed analyst's diagnostic in the page.
+    if (council_ok and council_out.strip()
+            and (not use_opus or (opus_ok and opus_out.strip()))
+            and (not use_second or (second_ok and second_out.strip()))):
+        notify_report_saved('macro', out_path, html_body)
+    else:
+        logger.warning('總經報告含失敗或空白結果，未自動同步 SA REPORT（%s）', out_path.name)
 
     return out_path
 

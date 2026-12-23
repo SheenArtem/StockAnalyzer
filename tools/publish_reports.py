@@ -57,6 +57,13 @@ def load_cta_index() -> list[dict]:
     return sorted(records, key=lambda r: (r["date"], r["time"]), reverse=True)
 
 
+def public_cta_html(rid: str, source: bytes) -> bytes:
+    """公開版排除整排本機查核簿連結，其他位元組維持不變。"""
+    links = r'<a href="' + re.escape(rid) + r'_files/[\w-]+\.xlsx">[^<]*</a>'
+    row = '<div class="web aside">隨附查核檔　(?:' + links + '　?)+</div>'
+    return re.sub(row, '', source.decode('utf-8')).encode('utf-8')
+
+
 def sync_cta_reports(publish_repo: Path) -> int:
     """只同步清單列出的報告，各有可直接閱讀的網頁與原始 PDF。"""
     files = [CTA_DIR / f"{r['report_id']}.{ext}"
@@ -67,7 +74,10 @@ def sync_cta_reports(publish_repo: Path) -> int:
     dest = publish_repo / "cta"
     dest.mkdir(parents=True, exist_ok=True)
     for source in files:
-        shutil.copy2(source, dest / source.name)
+        if source.suffix == ".html":
+            (dest / source.name).write_bytes(public_cta_html(source.stem, source.read_bytes()))
+        else:
+            shutil.copy2(source, dest / source.name)
     return len(files)
 
 
@@ -186,6 +196,12 @@ def build_index(publish_repo: Path) -> str:
         parser = _PARSERS[cat]
         files = [sub / path.name for path, _ in _source_pages(cat, SOURCES[cat])
                  if (sub / path.name).is_file()]
+        if cat == 'ai':
+            # 僅保留已單篇發佈的 Markdown 網頁，全量同步不補發歷史文字檔。
+            for record in load_report_index(SOURCES[cat], strict=True):
+                page = sub / (record['report_id'] + '.html')
+                if record['format'] == 'md' and page.is_file() and page not in files:
+                    files.append(page)
         has_latest = any(f.name == 'latest.html' for f in files)
         if cat == "macro":
             # latest.html 改放標題旁連結按鈕，不再單獨列卡片（避免與最新日期卡重複）

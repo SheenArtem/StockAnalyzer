@@ -38,14 +38,27 @@ class Delivery(unittest.TestCase):
                     with self.assertRaises(Blocked):
                         delivery.bundle(package, source)
 
-    def test_late_site_not_duplicate_publish(self):
-        d5 = dict(ok=True, rid="report", row=dict(report_id="report", ticker="AVGO"),
+    def _receipts(self, ticker):
+        d5 = dict(ok=True, rid="report", row=dict(report_id="report", ticker=ticker),
                   files={"report.html": "1"*64, "report.pdf": "2"*64})
         remote = {"cta/"+k:d for k,d in d5["files"].items()}
         pushed = dict(commit="a"*40, remote=remote, paths=list(remote)+["index.html"], index="3"*64)
         public = dict(verified=True, commit=pushed["commit"], rows=[
             dict(path=k, url=delivery.HOST+k, h=d, status=200, ok=True, correct=True)
             for k,d in {**remote, "":pushed["index"]}.items()])
+        return d5, pushed, public
+
+    def test_publication_accepts_untracked_ticker(self):
+        d5, pushed, public = self._receipts("6531")
+        self.assertEqual(delivery.publication(d5, pushed, public), "本機、遠端及公開讀回紀錄一致")
+
+    def test_publication_requires_nonblank_ticker_string(self):
+        for ticker in ("", " \t\n", None, 6531):
+            with self.subTest(ticker=ticker), self.assertRaises(Blocked):
+                delivery.publication(*self._receipts(ticker))
+
+    def test_late_site_not_duplicate_publish(self):
+        d5, pushed, public = self._receipts("AVGO")
         self.assertIn("一致", delivery.publication(d5, pushed, public))
         self.assertIn("不重推", delivery.publication(d5, pushed))
         for patch_row in [dict(status=404), dict(h="4"*64), dict(url=delivery.HOST+"?query")]:

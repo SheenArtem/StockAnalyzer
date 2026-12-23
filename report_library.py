@@ -86,6 +86,25 @@ def _write_index(records):
     _atomic_text(REPORTS_DIR / 'index.json', json.dumps(records, ensure_ascii=False, indent=2))
 
 
+def notify_report_saved(category: str, path: Path, content: str) -> None:
+    """Notify the publisher only after the local report is committed and locks are released."""
+    text = content.strip()
+    if path.suffix == '.html':
+        ready = (re.match(r'(?:<!doctype\s+html\b[^>]*>\s*)?<html\b', text, re.I)
+                 and re.search(r'</html\s*>\s*$', text, re.I))
+    else:
+        ready = path.suffix == '.md' and text and not text.startswith('> ⚠️ **[DRIFT_DETECTED]**')
+    if not ready:
+        logger.warning('報告未完整或待人工複核，未自動同步 SA REPORT（%s）', path.name)
+        return
+    try:
+        # The publisher imports this library to read the archive.
+        from tools.report_autosync import after_save
+        after_save(category, path)
+    except Exception as exc:
+        logger.error('已存入本機，SA REPORT 自動同步異常（%s，%s）', path.name, type(exc).__name__)
+
+
 def _save(ticker, content, fmt, trigger_score, trend_score, value_score, json_data, units_checked):
     ticker = str(ticker or '').strip().upper()
     if not re.fullmatch(r'[A-Z0-9.^-]{1,20}', ticker):
@@ -118,7 +137,8 @@ def _save(ticker, content, fmt, trigger_score, trend_score, value_score, json_da
             for path in created:
                 path.unlink(missing_ok=True)
             raise
-        return rid
+    notify_report_saved('ai', path, content)
+    return rid
 
 
 def save_report(ticker, content, trigger_score=None, trend_score=None, value_score=None, *, units_checked=False):

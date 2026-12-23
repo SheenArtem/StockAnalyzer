@@ -70,6 +70,7 @@ def render_ai_reports():
     )
 
     st.title("AI 報告")
+    st.caption("正式報告存檔後會自動同步到公開的 [SA REPORT](https://sheenartem.github.io/sa-reports/)，包括未追蹤的股票。請勿貼入私人資料。")
     section = section_nav("報告工作區", ["報告庫", "建立報告"], key='ai_section')
 
     if section == "建立報告":
