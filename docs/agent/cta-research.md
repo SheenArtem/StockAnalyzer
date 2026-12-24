@@ -4,7 +4,7 @@
 
 ## 模型協作
 
-僅四檔既有兩場按[分級派工與週額例外](cta-watch/model_router/README.md)執行。日常查核和觸發後的隔離新版分開，換機先讀[復原程序](cta-watch/RESTORE.md)。其他工作依下列通則。
+所有會話派工先按[額度平衡與接手](llm-usage.md#主控會話的額度平衡)核實。僅四檔既有兩場按[三家會話直接派工](cta-watch/model_router/README.md)執行。日常查核與觸發後的隔離新版分開，當前會話接手不能替代獨立稽核。換機先讀[復原程序](cta-watch/RESTORE.md)。其他工作依下列通則。
 
 CTA 的研究、追蹤、更新、重算與稽核可同時使用 Codex 和 Claude。各自選用當下可用的最新旗艦研究模型，推理強度設至該模型在執行工具支援的最高級。Astra 明確使用 `ultra`，不可用 `max` 代替。Claude Fable 使用其最高推理級別。按[模型選用與執行參數](llm-usage.md)核對實際版本及設定。
 
